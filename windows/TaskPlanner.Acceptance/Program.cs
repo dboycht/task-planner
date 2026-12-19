@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using System.Globalization;
+using System.Text.Json;
 using TaskPlanner.Sync;
 
 namespace TaskPlanner.Acceptance;
@@ -401,7 +402,8 @@ internal static class Program
             FakeResponse.Json(200, LoginJson("tok-q3a", "db-q3a")),
             FakeResponse.Json(200, ChangesJson("db-q3a", d1, 1)),
             FakeResponse.DropConnection(),
-            FakeResponse.Json(200, ChangesJson("db-q3a", d1Marker, 2))))
+            FakeResponse.Json(200, ChangesJson("db-q3a", d1Marker, 2)),
+            FakeResponse.Json(410, "{\"error\":\"task_deleted\",\"current\":" + d1Marker + "}")))
         {
             using var session = new SyncSession($"http://127.0.0.1:{server.Port}", Path.Combine(root, "q3a"));
             await session.LoginAsync("alice", "secret");
@@ -415,6 +417,7 @@ internal static class Program
             Assert(session.Tasks.ContainsKey("q3-d1") && session.CountPendingForTask("q3-d1") == 1,
                 "Q3a 应保留本地待处理内容");
             Assert(session.GetTaskSyncLabel("q3-d1") == "远端已删除", "Q3a 应显示远端已删除");
+            Assert(server.RequestCount == 5, "Q3a 刷新应先向服务端确认原操作");
             var before = server.RequestCount;
             var flush = await session.FlushAsync(force: true);
             Assert(flush.Attempted == 0 && server.RequestCount == before, "Q3a 远端已删除任务不得再重放");
@@ -443,6 +446,133 @@ internal static class Program
             Assert(flush.Conflicts == 1 && flush.Completed == 0, "Q3b 应记录冲突且未完成操作");
         }
         Console.WriteLine("[Q3b] 模拟 410：记录远端删除并停止重放，保留待同步内容");
+
+        var legacyDir = Path.Combine(root, "q4-legacy");
+        Directory.CreateDirectory(legacyDir);
+        await using (var server = new FakeServer(
+            FakeResponse.Json(200, LoginJson("tok-legacy-new", "db-legacy"))))
+        {
+            var url = $"http://127.0.0.1:{server.Port}";
+            var key = $"{url}|db-legacy|alice";
+            var legacyState = new Dictionary<string, object?>
+            {
+                ["accounts"] = new Dictionary<string, object?>
+                {
+                    [key] = new Dictionary<string, object?>
+                    {
+                        ["cursor"] = 0L,
+                        ["tasks"] = new Dictionary<string, object?>(),
+                        ["pending"] = new object[]
+                        {
+                            new Dictionary<string, object?>
+                            {
+                                ["operationId"] = "op-legacy",
+                                ["taskId"] = "task-legacy",
+                                ["method"] = "PUT",
+                                ["baseVersion"] = 0L,
+                                ["requestJson"] = "{}",
+                                ["createdAt"] = 1L,
+                            },
+                        },
+                        ["conflicts"] = new Dictionary<string, object?>(),
+                    },
+                },
+                ["lastSession"] = new Dictionary<string, object?>
+                {
+                    ["serverUrl"] = url,
+                    ["account"] = "alice",
+                    ["databaseId"] = "db-legacy",
+                    ["token"] = "PLAINTEXT-TOKEN",
+                    ["expiresAt"] = 9999999999L,
+                },
+            };
+            File.WriteAllText(
+                Path.Combine(legacyDir, "state.json"),
+                JsonSerializer.Serialize(legacyState, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+            using var session = new SyncSession(url, legacyDir);
+            Assert(!session.TryRestoreSavedSession(), "legacy plaintext session must require login");
+            var statePath = Path.Combine(legacyDir, "state.json");
+            Assert(!File.ReadAllText(statePath).Contains("PLAINTEXT-TOKEN"),
+                "legacy plaintext token must be removed");
+            Assert(!AnyFileContains(legacyDir, "PLAINTEXT-TOKEN"),
+                "no state or temporary file may keep the legacy plaintext token");
+            await session.LoginAsync("alice", "secret");
+            Assert(session.PendingCount == 1, "legacy queue must survive migration and re-login");
+            Assert(!File.ReadAllText(statePath).Contains("tok-legacy-new"),
+                "state.json must not contain the new bearer token");
+            Assert(!AnyFileContains(legacyDir, "tok-legacy-new"),
+                "no state or temporary file may contain the bearer token");
+        }
+        Console.WriteLine("[Q4a] 旧明文 token 迁移：清除明文并要求重新登录，任务/队列保留");
+
+        var credDir = Path.Combine(root, "q4-credential");
+        var credTask = TaskJson("q4-task", "Q4 Task");
+        await using (var server = new FakeServer(
+            FakeResponse.Json(200, LoginJson("tok-cred-1", "db-cred")),
+            FakeResponse.Json(200, ChangesJson("db-cred", credTask, 1)),
+            FakeResponse.DropConnection(),
+            FakeResponse.Json(200, LoginJson("tok-cred-2", "db-cred"))))
+        {
+            var url = $"http://127.0.0.1:{server.Port}";
+            string firstToken;
+            using (var session = new SyncSession(url, credDir))
+            {
+                await session.LoginAsync("alice", "secret");
+                await session.RefreshAsync();
+                firstToken = session.Api.Token ?? "";
+                Assert(firstToken.Length > 0, "login token should be available");
+                await session.CompleteAsync(Require(session, "q4-task"));
+                Assert(session.PendingCount == 1, "response-loss completion should stay queued");
+                var stateText = File.ReadAllText(Path.Combine(credDir, "state.json"));
+                Assert(!stateText.Contains(firstToken), "state.json must not contain bearer token");
+                Assert(File.Exists(Path.Combine(credDir, "session.credential")),
+                    "DPAPI credential file should exist");
+                Assert(!AnyFileContains(credDir, firstToken),
+                    "no state or temporary file may contain the plaintext bearer token");
+                Assert(!Directory.GetFiles(credDir, "*.tmp").Any(),
+                    "no temporary credential/state files should remain");
+            }
+            File.WriteAllBytes(Path.Combine(credDir, "session.credential"), new byte[] { 1, 2, 3, 4, 5 });
+            using (var session = new SyncSession(url, credDir))
+            {
+                Assert(!session.TryRestoreSavedSession(),
+                    "unreadable protected credential must not restore the session");
+                Assert(!File.ReadAllText(Path.Combine(credDir, "state.json")).Contains("tok-cred-1"),
+                    "state.json still must not contain the token");
+                await session.LoginAsync("alice", "secret");
+                Assert(session.PendingCount == 1,
+                    "pending queue must survive unreadable credential and re-login");
+                Assert(session.Tasks.ContainsKey("q4-task"),
+                    "cached task must survive unreadable credential and re-login");
+                Assert(!AnyFileContains(credDir, "tok-cred-1") && !AnyFileContains(credDir, "tok-cred-2"),
+                    "tokens must stay out of all files");
+            }
+        }
+        Console.WriteLine("[Q4b] DPAPI 凭据保护：状态/临时文件无 token；凭据不可读时重新登录且队列仍在");
+
+        var deleteTask = TaskJson("q4-del", "Q4 Delete");
+        var deleteMarker = TaskJson("q4-del", "", 2, "TODO", true);
+        await using (var server = new FakeServer(
+            FakeResponse.Json(200, LoginJson("tok-del", "db-del")),
+            FakeResponse.Json(200, ChangesJson("db-del", deleteTask, 1)),
+            FakeResponse.DropConnection(),
+            FakeResponse.Json(200, ChangesJson("db-del", deleteMarker, 2)),
+            FakeResponse.Json(200, deleteMarker)))
+        {
+            using var session = new SyncSession(
+                $"http://127.0.0.1:{server.Port}", Path.Combine(root, "q4-del"));
+            await session.LoginAsync("alice", "secret");
+            await session.RefreshAsync();
+            await session.DeleteAsync(Require(session, "q4-del"));
+            Assert(session.PendingCount == 1 && session.GetTaskSyncLabel("q4-del") == "待同步删除",
+                "Q4c response-loss delete should stay queued");
+            await session.RefreshAsync();
+            Assert(session.ConflictCount == 0 && session.PendingCount == 0,
+                "Q4c refresh must confirm own delete and dequeue without conflict");
+            Assert(!session.Tasks.ContainsKey("q4-del"), "Q4c confirmed delete should remove the local task");
+            Assert(server.RequestCount == 5, "Q4c should confirm with the persisted DELETE request");
+        }
+        Console.WriteLine("[Q4c] 本机删除响应丢失：先拉取再确认并出队，不误报远端冲突");
     }
 
     private static string LoginJson(string token, string databaseId) =>
@@ -515,6 +645,23 @@ internal static class Program
         {
             throw new InvalidOperationException("断言失败：" + message);
         }
+    }
+
+    private static bool AnyFileContains(string directory, string text)
+    {
+        var needle = Encoding.UTF8.GetBytes(text);
+        foreach (var file in Directory.GetFiles(directory))
+        {
+            if (Path.GetFileName(file) == "state.lock")
+            {
+                continue;
+            }
+            if (File.ReadAllBytes(file).AsSpan().IndexOf(needle) >= 0)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private sealed record FakeResponse(

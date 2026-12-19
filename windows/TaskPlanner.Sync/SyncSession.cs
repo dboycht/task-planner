@@ -131,9 +131,9 @@ public sealed class SyncSession : IDisposable
                 ServerUrl = ServerUrl,
                 Account = Account,
                 DatabaseId = DatabaseId,
-                Token = Api.Token ?? "",
                 ExpiresAt = login.ExpiresAt,
             };
+            _store.SaveSessionCredential(login.Token);
             _store.Save();
             ResetBackoff();
         }
@@ -149,9 +149,14 @@ public sealed class SyncSession : IDisposable
         if (saved is null
             || string.IsNullOrWhiteSpace(saved.ServerUrl)
             || string.IsNullOrWhiteSpace(saved.Account)
-            || string.IsNullOrWhiteSpace(saved.DatabaseId)
-            || string.IsNullOrWhiteSpace(saved.Token))
+            || string.IsNullOrWhiteSpace(saved.DatabaseId))
         {
+            return false;
+        }
+        var token = _store.TryReadSessionCredential();
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            _store.ClearSavedSession();
             return false;
         }
 
@@ -172,7 +177,7 @@ public sealed class SyncSession : IDisposable
             ServerUrl = normalized;
         }
 
-        Api.Token = saved.Token;
+        Api.Token = token;
         Account = saved.Account;
         DatabaseId = saved.DatabaseId;
         TokenExpiresAt = saved.ExpiresAt;
@@ -190,11 +195,7 @@ public sealed class SyncSession : IDisposable
         TokenExpiresAt = 0;
         _state = null;
         _accountKey = "";
-        if (_store.State.LastSession is not null)
-        {
-            _store.State.LastSession = null;
-            _store.Save();
-        }
+        _store.ClearSavedSession();
         ResetBackoff();
     }
 
@@ -430,6 +431,7 @@ public sealed class SyncSession : IDisposable
         var state = RequireState();
         var pages = 0;
         var applied = 0;
+        var confirmations = new HashSet<string>();
         while (true)
         {
             var page = await Api.GetChangesAsync(state.Cursor, ct);
@@ -450,11 +452,11 @@ public sealed class SyncSession : IDisposable
                     && string.Equals(_store.State.LastSession.Account, Account, StringComparison.Ordinal))
                 {
                     _store.State.LastSession.DatabaseId = DatabaseId;
-                    _store.State.LastSession.Token = Api.Token ?? "";
                 }
                 state = _state;
                 pages = 0;
                 applied = 0;
+                confirmations.Clear();
                 ResetBackoff();
                 continue;
             }
@@ -462,7 +464,10 @@ public sealed class SyncSession : IDisposable
             foreach (var change in page.Changes)
             {
                 applied++;
-                ApplyRemoteChange(state, change);
+                if (ApplyRemoteChange(state, change))
+                {
+                    confirmations.Add(change.Id);
+                }
             }
             // Advance and persist the cursor only after the whole page has been applied.
             state.Cursor = page.Cursor;
@@ -472,11 +477,19 @@ public sealed class SyncSession : IDisposable
                 break;
             }
         }
-        ResetBackoff();
+        var confirmationTransient = false;
+        foreach (var taskId in confirmations)
+        {
+            confirmationTransient |= await ConfirmRemoteDeletionAsync(state, taskId, ct);
+        }
+        if (!confirmationTransient)
+        {
+            ResetBackoff();
+        }
         return new RefreshResult { Pages = pages, Applied = applied, Cursor = state.Cursor };
     }
 
-    private void ApplyRemoteChange(AccountState state, TaskDto change)
+    private bool ApplyRemoteChange(AccountState state, TaskDto change)
     {
         var hasPending = state.Pending.Any(op => op.TaskId == change.Id);
         state.Conflicts.TryGetValue(change.Id, out var conflict);
@@ -484,6 +497,13 @@ public sealed class SyncSession : IDisposable
         {
             if (change.Deleted)
             {
+                if (hasPending && conflict is null)
+                {
+                    // The deletion marker may be the receipt of our own DELETE whose response
+                    // was lost. Confirm with the persisted operation request before treating
+                    // it as a remote conflict.
+                    return true;
+                }
                 state.Conflicts[change.Id] = new TaskConflict
                 {
                     TaskId = change.Id,
@@ -493,6 +513,7 @@ public sealed class SyncSession : IDisposable
                     RecordedAt = NowMs(),
                 };
                 _store.Save();
+                return false;
             }
             else if (conflict is not null
                 && conflict.Reason != "remote_deleted"
@@ -500,13 +521,115 @@ public sealed class SyncSession : IDisposable
             {
                 conflict.Remote = change;
             }
-            return;
+            return false;
         }
 
         if (change.Deleted)
             state.Tasks.Remove(change.Id);
         else
             state.Tasks[change.Id] = change;
+        return false;
+    }
+
+    private async Task<bool> ConfirmRemoteDeletionAsync(
+        AccountState state,
+        string taskId,
+        CancellationToken ct)
+    {
+        while (true)
+        {
+            if (state.Conflicts.ContainsKey(taskId))
+            {
+                return false;
+            }
+            var operation = state.Pending.FirstOrDefault(op => op.TaskId == taskId);
+            if (operation is null)
+            {
+                return false;
+            }
+            try
+            {
+                TaskDto envelope;
+                if (operation.Method == "PUT")
+                    envelope = await Api.PutTaskJsonAsync(operation.TaskId, operation.RequestJson, ct);
+                else if (operation.Method == "DELETE")
+                    envelope = await Api.DeleteTaskJsonAsync(operation.TaskId, operation.RequestJson, ct);
+                else
+                    throw new InvalidOperationException("未知的待同步操作类型：" + operation.Method);
+
+                state.Pending.Remove(operation);
+                var hasRemaining = state.Pending.Any(op => op.TaskId == taskId);
+                if (!hasRemaining)
+                {
+                    if (envelope.Deleted)
+                        state.Tasks.Remove(taskId);
+                    else
+                        state.Tasks[taskId] = envelope;
+                    state.Conflicts.Remove(taskId);
+                }
+                _store.Save();
+                ResetBackoff();
+                if (!hasRemaining)
+                {
+                    return false;
+                }
+            }
+            catch (ApiException ex) when (ex.StatusCode == 401)
+            {
+                throw;
+            }
+            catch (ApiException ex) when (ex.StatusCode == 409)
+            {
+                var version = ex.Current?.Version.ToString() ?? "?";
+                RecordConflict(
+                    state,
+                    taskId,
+                    "version_conflict",
+                    $"任务已被其他客户端修改（云端版本 v{version}）；本地待同步操作已保留。",
+                    ex.Current);
+                return false;
+            }
+            catch (ApiException ex) when (ex.StatusCode == 410)
+            {
+                RecordConflict(
+                    state,
+                    taskId,
+                    "remote_deleted",
+                    "任务已在其他客户端删除（410）；本地待同步内容已保留，已停止重放。",
+                    ex.Current);
+                return false;
+            }
+            catch (ApiException ex) when (ex.StatusCode == 404)
+            {
+                RecordConflict(
+                    state,
+                    taskId,
+                    "task_not_found",
+                    "远端找不到该任务（404）；本地待同步内容已保留，已停止重放。",
+                    null);
+                return false;
+            }
+            catch (ApiException ex) when (ex.StatusCode >= 500)
+            {
+                MarkTransientFailure();
+                return true;
+            }
+            catch (ApiException ex)
+            {
+                RecordConflict(
+                    state,
+                    taskId,
+                    "rejected",
+                    $"服务端拒绝了该操作（{ex.StatusCode} {ex.ErrorCode}）；本地待同步内容已保留。",
+                    null);
+                return false;
+            }
+            catch (Exception ex) when (IsTransient(ex) && !ct.IsCancellationRequested)
+            {
+                MarkTransientFailure();
+                return true;
+            }
+        }
     }
 
     private async Task<FlushResult> FlushCoreAsync(bool force, CancellationToken ct)
@@ -632,9 +755,7 @@ public sealed class SyncSession : IDisposable
 
         if (transientFailure)
         {
-            _consecutiveTransientFailures++;
-            var index = Math.Min(_consecutiveTransientFailures - 1, BackoffSeconds.Length - 1);
-            _nextRetryUtc = DateTimeOffset.UtcNow.AddSeconds(BackoffSeconds[index]);
+            MarkTransientFailure();
         }
         else
         {
@@ -669,6 +790,13 @@ public sealed class SyncSession : IDisposable
             RecordedAt = NowMs(),
         };
         _store.Save();
+    }
+
+    private void MarkTransientFailure()
+    {
+        _consecutiveTransientFailures++;
+        var index = Math.Min(_consecutiveTransientFailures - 1, BackoffSeconds.Length - 1);
+        _nextRetryUtc = DateTimeOffset.UtcNow.AddSeconds(BackoffSeconds[index]);
     }
 
     private void ResetBackoff()

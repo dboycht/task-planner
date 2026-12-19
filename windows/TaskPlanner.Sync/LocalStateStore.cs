@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -16,7 +17,6 @@ public sealed class SavedSession
     public string ServerUrl { get; set; } = "";
     public string Account { get; set; } = "";
     public string DatabaseId { get; set; } = "";
-    public string Token { get; set; } = "";
     public long ExpiresAt { get; set; }
 }
 
@@ -44,12 +44,16 @@ public sealed class LocalStateStore : IDisposable
         WriteIndented = true,
     };
     private static readonly UTF8Encoding Utf8NoBom = new(false);
+    private static readonly byte[] CredentialEntropy = Encoding.UTF8.GetBytes("TaskPlanner.Windows.Session.v1");
 
     private readonly string _path;
+    private readonly string _credentialPath;
     private readonly FileStream _lockStream;
     private bool _disposed;
 
     public LocalState State { get; private set; }
+
+    public bool HasSessionCredential => File.Exists(_credentialPath);
 
     public LocalStateStore(string dataDirectory)
     {
@@ -71,7 +75,15 @@ public sealed class LocalStateStore : IDisposable
             throw new DataDirectoryInUseException(dataDirectory, ex);
         }
         _path = Path.Combine(dataDirectory, "state.json");
-        State = Load();
+        _credentialPath = Path.Combine(dataDirectory, "session.credential");
+        State = Load(out var legacyPlaintext);
+        if (legacyPlaintext)
+        {
+            // Plaintext sessions from older builds must not be reused; accounts/cursors/queues stay.
+            State.LastSession = null;
+            Save();
+            ClearSessionCredential();
+        }
     }
 
     public AccountState GetAccount(string key)
@@ -92,6 +104,82 @@ public sealed class LocalStateStore : IDisposable
         File.Move(tempPath, _path, overwrite: true);
     }
 
+    public void SaveSessionCredential(string token)
+    {
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            ClearSessionCredential();
+            return;
+        }
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new PlatformNotSupportedException("会话凭据需要 Windows DPAPI（CurrentUser）。");
+        }
+        var plain = Encoding.UTF8.GetBytes(token);
+        byte[] protectedBytes;
+        try
+        {
+            protectedBytes = ProtectedData.Protect(plain, CredentialEntropy, DataProtectionScope.CurrentUser);
+        }
+        finally
+        {
+            Array.Clear(plain, 0, plain.Length);
+        }
+        var tempPath = _credentialPath + ".tmp";
+        File.WriteAllBytes(tempPath, protectedBytes);
+        File.Move(tempPath, _credentialPath, overwrite: true);
+    }
+
+    public string? TryReadSessionCredential()
+    {
+        if (!File.Exists(_credentialPath))
+        {
+            return null;
+        }
+        if (!OperatingSystem.IsWindows())
+        {
+            return null;
+        }
+        try
+        {
+            var protectedBytes = File.ReadAllBytes(_credentialPath);
+            var plain = ProtectedData.Unprotect(protectedBytes, CredentialEntropy, DataProtectionScope.CurrentUser);
+            try
+            {
+                return Encoding.UTF8.GetString(plain);
+            }
+            finally
+            {
+                Array.Clear(plain, 0, plain.Length);
+            }
+        }
+        catch (CryptographicException)
+        {
+            return null;
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    public void ClearSessionCredential()
+    {
+        TryDelete(_credentialPath);
+        TryDelete(_credentialPath + ".tmp");
+    }
+
+    public void ClearSavedSession()
+    {
+        State.LastSession = null;
+        Save();
+        ClearSessionCredential();
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -102,8 +190,9 @@ public sealed class LocalStateStore : IDisposable
         _lockStream.Dispose();
     }
 
-    private LocalState Load()
+    private LocalState Load(out bool legacyPlaintext)
     {
+        legacyPlaintext = false;
         if (!File.Exists(_path))
         {
             return new LocalState();
@@ -111,11 +200,39 @@ public sealed class LocalStateStore : IDisposable
         try
         {
             var text = File.ReadAllText(_path, Encoding.UTF8);
+            using (var document = JsonDocument.Parse(text))
+            {
+                if (document.RootElement.TryGetProperty("lastSession", out var lastSession)
+                    && lastSession.ValueKind == JsonValueKind.Object
+                    && lastSession.TryGetProperty("token", out var legacyToken)
+                    && legacyToken.ValueKind == JsonValueKind.String
+                    && !string.IsNullOrEmpty(legacyToken.GetString()))
+                {
+                    legacyPlaintext = true;
+                }
+            }
             return JsonSerializer.Deserialize<LocalState>(text, JsonOptions) ?? new LocalState();
         }
         catch (JsonException)
         {
             return new LocalState();
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
         }
     }
 }
