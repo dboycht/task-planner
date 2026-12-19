@@ -1,0 +1,56 @@
+namespace TaskPlanner.Sync;
+
+public sealed class ReminderPoint
+{
+    public string Anchor { get; set; } = "DUE";
+    public int OffsetMinutes { get; set; }
+}
+
+public sealed class TaskDto
+{
+    public string Id { get; set; } = "";
+    public string Title { get; set; } = "";
+    public string Description { get; set; } = "";
+    public string Status { get; set; } = "TODO";
+    public int Priority { get; set; } = 50;
+    public long? StartTime { get; set; }
+    public long? DueTime { get; set; }
+    public long? CompletedAt { get; set; }
+    public List<string> Tags { get; set; } = new();
+    public List<ReminderPoint> ReminderPolicy { get; set; } = new();
+    public string? RecurRule { get; set; }
+    public string? RecurGroup { get; set; }
+    public string? TimeZone { get; set; }
+    public long Version { get; set; }
+    public long UpdatedAt { get; set; }
+    public long CreatedAt { get; set; }
+    public bool Deleted { get; set; }
+}
+
+public sealed class LoginResult
+{
+    public string Token { get; set; } = "";
+    public long ExpiresAt { get; set; }
+}
+
+public sealed class ChangePage
+{
+    public List<TaskDto> Changes { get; set; } = new();
+    public long Cursor { get; set; }
+    public bool HasMore { get; set; }
+}
+
+public sealed class ApiException : Exception
+{
+    public int StatusCode { get; }
+    public string ErrorCode { get; }
+    public TaskDto? Current { get; }
+
+    public ApiException(int statusCode, string errorCode, TaskDto? current = null)
+        : base($"HTTP {statusCode}: {errorCode}")
+    {
+        StatusCode = statusCode;
+        ErrorCode = errorCode;
+        Current = current;
+    }
+}
