@@ -77,13 +77,21 @@ public sealed class LocalStateStore : IDisposable
         }
         _path = Path.Combine(dataDirectory, "state.json");
         _credentialPath = Path.Combine(dataDirectory, "session.credential");
-        State = Load(out var legacySession);
-        if (legacySession)
+        try
         {
-            // Old plaintext or two-file sessions are not reliably bound; require login again.
-            // Accounts, cursors and queues stay.
-            Save();
-            ClearSessionCredential();
+            State = Load(out var legacySession);
+            if (legacySession)
+            {
+                // Keep the migration marker until both credential files are gone.
+                File.Delete(_credentialPath);
+                File.Delete(_credentialPath + ".tmp");
+                Save();
+            }
+        }
+        catch
+        {
+            _lockStream.Dispose();
+            throw;
         }
     }
 

@@ -47,7 +47,15 @@ public sealed class SyncSession : IDisposable
             throw new ArgumentException("服务器地址不能为空", nameof(serverUrl));
         ServerUrl = serverUrl.Trim().TrimEnd('/');
         Api = new ApiClient(ServerUrl);
-        _store = new LocalStateStore(dataDirectory);
+        try
+        {
+            _store = new LocalStateStore(dataDirectory);
+        }
+        catch
+        {
+            Api.Dispose();
+            throw;
+        }
     }
 
     public bool IsLoggedIn => _state is not null && !string.IsNullOrEmpty(Account);

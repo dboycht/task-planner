@@ -15,6 +15,7 @@ internal static class Program
         try
         {
             var options = AcceptanceOptions.Parse(args);
+            SessionMigrationChecks.Run(options.WorkDirectory);
             await RunAsync(options);
             await RunFakeBackendChecksAsync(options.WorkDirectory);
             await RunQueueFakeChecksAsync(options.WorkDirectory);
