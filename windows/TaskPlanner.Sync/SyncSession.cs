@@ -126,15 +126,15 @@ public sealed class SyncSession : IDisposable
             TokenExpiresAt = login.ExpiresAt;
             _accountKey = BuildKey(trimmed, DatabaseId);
             _state = _store.GetAccount(_accountKey);
-            _store.State.LastSession = new SavedSession
+            _store.Save();
+            _store.SaveSessionRecord(new SessionRecord
             {
                 ServerUrl = ServerUrl,
                 Account = Account,
                 DatabaseId = DatabaseId,
                 ExpiresAt = login.ExpiresAt,
-            };
-            _store.SaveSessionCredential(login.Token);
-            _store.Save();
+                Token = login.Token,
+            });
             ResetBackoff();
         }
         finally
@@ -145,22 +145,14 @@ public sealed class SyncSession : IDisposable
 
     public bool TryRestoreSavedSession()
     {
-        var saved = _store.State.LastSession;
-        if (saved is null
-            || string.IsNullOrWhiteSpace(saved.ServerUrl)
-            || string.IsNullOrWhiteSpace(saved.Account)
-            || string.IsNullOrWhiteSpace(saved.DatabaseId))
+        var record = _store.TryReadSessionRecord();
+        if (record is null)
         {
-            return false;
-        }
-        var token = _store.TryReadSessionCredential();
-        if (string.IsNullOrWhiteSpace(token))
-        {
-            _store.ClearSavedSession();
+            _store.ClearSessionCredential();
             return false;
         }
 
-        var normalized = saved.ServerUrl.Trim().TrimEnd('/');
+        var normalized = record.ServerUrl.Trim().TrimEnd('/');
         if (!string.Equals(normalized, ServerUrl, StringComparison.OrdinalIgnoreCase))
         {
             ApiClient candidate;
@@ -170,6 +162,7 @@ public sealed class SyncSession : IDisposable
             }
             catch (ArgumentException)
             {
+                _store.ClearSessionCredential();
                 return false;
             }
             Api.Dispose();
@@ -177,10 +170,10 @@ public sealed class SyncSession : IDisposable
             ServerUrl = normalized;
         }
 
-        Api.Token = token;
-        Account = saved.Account;
-        DatabaseId = saved.DatabaseId;
-        TokenExpiresAt = saved.ExpiresAt;
+        Api.Token = record.Token;
+        Account = record.Account;
+        DatabaseId = record.DatabaseId;
+        TokenExpiresAt = record.ExpiresAt;
         _accountKey = BuildKey(Account, DatabaseId);
         _state = _store.GetAccount(_accountKey);
         ResetBackoff();
@@ -195,7 +188,7 @@ public sealed class SyncSession : IDisposable
         TokenExpiresAt = 0;
         _state = null;
         _accountKey = "";
-        _store.ClearSavedSession();
+        _store.ClearSessionCredential();
         ResetBackoff();
     }
 
@@ -447,12 +440,14 @@ public sealed class SyncSession : IDisposable
                 DatabaseId = page.DatabaseId;
                 _accountKey = BuildKey(Account, DatabaseId);
                 _state = _store.GetAccount(_accountKey);
-                if (_store.State.LastSession is not null
-                    && string.Equals(_store.State.LastSession.ServerUrl, ServerUrl, StringComparison.OrdinalIgnoreCase)
-                    && string.Equals(_store.State.LastSession.Account, Account, StringComparison.Ordinal))
+                _store.SaveSessionRecord(new SessionRecord
                 {
-                    _store.State.LastSession.DatabaseId = DatabaseId;
-                }
+                    ServerUrl = ServerUrl,
+                    Account = Account,
+                    DatabaseId = DatabaseId,
+                    ExpiresAt = TokenExpiresAt,
+                    Token = Api.Token ?? "",
+                });
                 state = _state;
                 pages = 0;
                 applied = 0;

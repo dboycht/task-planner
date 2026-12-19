@@ -37,11 +37,14 @@ TaskPlanner.Windows.exe --server http://127.0.0.1:8765 --data-dir D:\path\to\dat
 ```
 
 本地状态 `state.json` 以「服务器地址 + 数据库实例标识 + 账号」为键，分别保存增量游标和任务缓存；
-同时保存每账号的待同步操作队列与冲突记录。登录只使用会话 token（本地保存以便离线重启恢复
-上次会话），密码不落盘。会话 token 通过 Windows DPAPI（CurrentUser）加密保存在
-`session.credential`，`state.json` 与临时文件不含明文 token；退出登录会清除保存的 token，
-但保留待同步队列。旧版 `state.json` 中的明文 token 会被清除并要求重新登录（任务/游标/队列保留）；
-受保护凭据不可读时同样要求重新登录且队列保留。客户端独占数据目录（`state.lock`）：
+同时保存每账号的待同步操作队列与冲突记录。登录只使用会话凭据（本地保存以便离线重启恢复
+上次会话），密码不落盘。会话凭据通过 Windows DPAPI（CurrentUser）加密保存在
+`session.credential`，记录内包含服务地址、账号、数据库实例、过期时间与 token，单文件原子替换；
+`state.json` 只保存任务/游标/队列，不含任何会话元数据或 token，临时文件也不含明文 token。
+退出登录会清除保存的会话凭据，但保留待同步队列。旧版明文格式与旧双文件格式（`state.json`
+的 `lastSession` + `session.credential`）没有可靠绑定，加载时清除会话 metadata 与凭据并要求
+重新登录（任务/游标/队列保留）；受保护凭据不可读或来自不同账号的错配文件同样拒绝恢复，
+不触发网络请求且保留各账号数据。客户端独占数据目录（`state.lock`）：
 第二个进程使用同一目录时会提示被占用并拒绝写入，需关闭其他窗口或用 `--data-dir` 指定独立目录。
 
 ## 行为约定

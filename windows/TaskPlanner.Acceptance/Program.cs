@@ -573,6 +573,69 @@ internal static class Program
             Assert(server.RequestCount == 5, "Q4c should confirm with the persisted DELETE request");
         }
         Console.WriteLine("[Q4c] 本机删除响应丢失：先拉取再确认并出队，不误报远端冲突");
+
+        var mixedDir = Path.Combine(root, "q5-mixed");
+        var recordSourceDir = Path.Combine(root, "q5-record-b");
+        await using (var server = new FakeServer(
+            FakeResponse.Json(200, LoginJson("tok-B", "db-B")),
+            FakeResponse.Json(200, LoginJson("tok-A", "db-A"))))
+        {
+            var url = $"http://127.0.0.1:{server.Port}";
+            using (var bSession = new SyncSession(url, recordSourceDir))
+            {
+                await bSession.LoginAsync("bob", "secret");
+            }
+            var credentialB = File.ReadAllBytes(Path.Combine(recordSourceDir, "session.credential"));
+            Directory.CreateDirectory(mixedDir);
+            var keyA = $"{url}|db-A|alice";
+            var legacyMixedState = new Dictionary<string, object?>
+            {
+                ["accounts"] = new Dictionary<string, object?>
+                {
+                    [keyA] = new Dictionary<string, object?>
+                    {
+                        ["cursor"] = 0L,
+                        ["tasks"] = new Dictionary<string, object?>(),
+                        ["pending"] = new object[]
+                        {
+                            new Dictionary<string, object?>
+                            {
+                                ["operationId"] = "op-mixed",
+                                ["taskId"] = "task-mixed",
+                                ["method"] = "PUT",
+                                ["baseVersion"] = 0L,
+                                ["requestJson"] = "{}",
+                                ["createdAt"] = 1L,
+                            },
+                        },
+                        ["conflicts"] = new Dictionary<string, object?>(),
+                    },
+                },
+                ["lastSession"] = new Dictionary<string, object?>
+                {
+                    ["serverUrl"] = url,
+                    ["account"] = "alice",
+                    ["databaseId"] = "db-A",
+                    ["expiresAt"] = 9999999999L,
+                },
+            };
+            var mixedStatePath = Path.Combine(mixedDir, "state.json");
+            File.WriteAllText(
+                mixedStatePath,
+                JsonSerializer.Serialize(legacyMixedState, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+            File.WriteAllBytes(Path.Combine(mixedDir, "session.credential"), credentialB);
+            var requestsBefore = server.RequestCount;
+            using var session = new SyncSession(url, mixedDir);
+            Assert(!session.TryRestoreSavedSession(), "old two-file sessions from different logins must be rejected");
+            Assert(server.RequestCount == requestsBefore, "rejected restore must not make network requests");
+            Assert(!File.ReadAllText(mixedStatePath).Contains("lastSession"),
+                "legacy lastSession metadata must be cleared");
+            Assert(!File.Exists(Path.Combine(mixedDir, "session.credential")),
+                "mismatched credential must be cleared");
+            await session.LoginAsync("alice", "secret");
+            Assert(session.PendingCount == 1, "account A queue must remain after clearing mismatched session");
+        }
+        Console.WriteLine("[Q5] 旧双文件来自不同登录：恢复拒绝、无网络请求，账号 A 队列保留");
     }
 
     private static string LoginJson(string token, string databaseId) =>

@@ -12,18 +12,19 @@ public sealed class AccountState
     public Dictionary<string, TaskConflict> Conflicts { get; set; } = new();
 }
 
-public sealed class SavedSession
+public sealed class SessionRecord
 {
+    public int Version { get; set; } = 1;
     public string ServerUrl { get; set; } = "";
     public string Account { get; set; } = "";
     public string DatabaseId { get; set; } = "";
+    public string Token { get; set; } = "";
     public long ExpiresAt { get; set; }
 }
 
 public sealed class LocalState
 {
     public Dictionary<string, AccountState> Accounts { get; set; } = new();
-    public SavedSession? LastSession { get; set; }
 }
 
 public sealed class DataDirectoryInUseException : Exception
@@ -76,11 +77,11 @@ public sealed class LocalStateStore : IDisposable
         }
         _path = Path.Combine(dataDirectory, "state.json");
         _credentialPath = Path.Combine(dataDirectory, "session.credential");
-        State = Load(out var legacyPlaintext);
-        if (legacyPlaintext)
+        State = Load(out var legacySession);
+        if (legacySession)
         {
-            // Plaintext sessions from older builds must not be reused; accounts/cursors/queues stay.
-            State.LastSession = null;
+            // Old plaintext or two-file sessions are not reliably bound; require login again.
+            // Accounts, cursors and queues stay.
             Save();
             ClearSessionCredential();
         }
@@ -104,18 +105,14 @@ public sealed class LocalStateStore : IDisposable
         File.Move(tempPath, _path, overwrite: true);
     }
 
-    public void SaveSessionCredential(string token)
+    public void SaveSessionRecord(SessionRecord record)
     {
-        if (string.IsNullOrWhiteSpace(token))
-        {
-            ClearSessionCredential();
-            return;
-        }
+        ArgumentNullException.ThrowIfNull(record);
         if (!OperatingSystem.IsWindows())
         {
             throw new PlatformNotSupportedException("会话凭据需要 Windows DPAPI（CurrentUser）。");
         }
-        var plain = Encoding.UTF8.GetBytes(token);
+        var plain = JsonSerializer.SerializeToUtf8Bytes(record, JsonOptions);
         byte[] protectedBytes;
         try
         {
@@ -123,20 +120,16 @@ public sealed class LocalStateStore : IDisposable
         }
         finally
         {
-            Array.Clear(plain, 0, plain.Length);
+            CryptographicOperations.ZeroMemory(plain);
         }
         var tempPath = _credentialPath + ".tmp";
         File.WriteAllBytes(tempPath, protectedBytes);
         File.Move(tempPath, _credentialPath, overwrite: true);
     }
 
-    public string? TryReadSessionCredential()
+    public SessionRecord? TryReadSessionRecord()
     {
-        if (!File.Exists(_credentialPath))
-        {
-            return null;
-        }
-        if (!OperatingSystem.IsWindows())
+        if (!File.Exists(_credentialPath) || !OperatingSystem.IsWindows())
         {
             return null;
         }
@@ -146,14 +139,27 @@ public sealed class LocalStateStore : IDisposable
             var plain = ProtectedData.Unprotect(protectedBytes, CredentialEntropy, DataProtectionScope.CurrentUser);
             try
             {
-                return Encoding.UTF8.GetString(plain);
+                var record = JsonSerializer.Deserialize<SessionRecord>(plain, JsonOptions);
+                if (record is null
+                    || string.IsNullOrWhiteSpace(record.ServerUrl)
+                    || string.IsNullOrWhiteSpace(record.Account)
+                    || string.IsNullOrWhiteSpace(record.DatabaseId)
+                    || string.IsNullOrWhiteSpace(record.Token))
+                {
+                    return null;
+                }
+                return record;
             }
             finally
             {
-                Array.Clear(plain, 0, plain.Length);
+                CryptographicOperations.ZeroMemory(plain);
             }
         }
         catch (CryptographicException)
+        {
+            return null;
+        }
+        catch (JsonException)
         {
             return null;
         }
@@ -173,13 +179,6 @@ public sealed class LocalStateStore : IDisposable
         TryDelete(_credentialPath + ".tmp");
     }
 
-    public void ClearSavedSession()
-    {
-        State.LastSession = null;
-        Save();
-        ClearSessionCredential();
-    }
-
     public void Dispose()
     {
         if (_disposed)
@@ -190,9 +189,9 @@ public sealed class LocalStateStore : IDisposable
         _lockStream.Dispose();
     }
 
-    private LocalState Load(out bool legacyPlaintext)
+    private LocalState Load(out bool legacySession)
     {
-        legacyPlaintext = false;
+        legacySession = false;
         if (!File.Exists(_path))
         {
             return new LocalState();
@@ -202,13 +201,12 @@ public sealed class LocalStateStore : IDisposable
             var text = File.ReadAllText(_path, Encoding.UTF8);
             using (var document = JsonDocument.Parse(text))
             {
-                if (document.RootElement.TryGetProperty("lastSession", out var lastSession)
-                    && lastSession.ValueKind == JsonValueKind.Object
-                    && lastSession.TryGetProperty("token", out var legacyToken)
-                    && legacyToken.ValueKind == JsonValueKind.String
-                    && !string.IsNullOrEmpty(legacyToken.GetString()))
+                var root = document.RootElement;
+                if (root.ValueKind == JsonValueKind.Object
+                    && root.TryGetProperty("lastSession", out var lastSession)
+                    && lastSession.ValueKind != JsonValueKind.Null)
                 {
-                    legacyPlaintext = true;
+                    legacySession = true;
                 }
             }
             return JsonSerializer.Deserialize<LocalState>(text, JsonOptions) ?? new LocalState();
