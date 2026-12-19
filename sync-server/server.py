@@ -10,7 +10,7 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 
 SCHEMA = """
@@ -27,6 +27,9 @@ CREATE TABLE IF NOT EXISTS changes (
     UNIQUE(account, operation_id)
 );
 CREATE INDEX IF NOT EXISTS changes_task ON changes(account, task_id, cursor);
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL
+);
 """
 
 DEFAULTS = {
@@ -34,6 +37,20 @@ DEFAULTS = {
     "status": "TODO", "tags": [], "reminderPolicy": [], "recurRule": None,
     "recurGroup": None, "timeZone": None, "completedAt": None,
 }
+
+
+def initialize_database(db):
+    db.executescript(SCHEMA)
+    with db:
+        db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('instanceId', ?)",
+                   (str(uuid4()),))
+
+
+def database_instance(db):
+    row = db.execute("SELECT value FROM meta WHERE key = 'instanceId'").fetchone()
+    if row is None:
+        raise RuntimeError("database instance id is missing")
+    return row[0]
 
 
 class APIError(Exception):
@@ -141,7 +158,7 @@ class Handler(BaseHTTPRequestHandler):
             db.execute("DELETE FROM sessions WHERE expires <= ?", (int(time.time()),))
             db.execute("INSERT INTO sessions VALUES (?, ?, ?)",
                        (token_hash(token), name, expires))
-        return {"token": token, "expiresAt": expires}
+        return {"token": token, "expiresAt": expires, "databaseId": database_instance(db)}
 
     def latest(self, db, account, task_id):
         row = db.execute(
@@ -216,7 +233,8 @@ class Handler(BaseHTTPRequestHandler):
             ).fetchall()
             page = rows[:100]
             return {"changes": [json.loads(row[1]) for row in page],
-                    "cursor": page[-1][0] if page else after, "hasMore": len(rows) > 100}
+                    "cursor": page[-1][0] if page else after, "hasMore": len(rows) > 100,
+                    "databaseId": database_instance(db)}
         if url.path.startswith("/v1/tasks/"):
             task_id = str(UUID(url.path.removeprefix("/v1/tasks/")))
             if self.command == "GET":
@@ -258,7 +276,7 @@ def main():
     args.db.parent.mkdir(parents=True, exist_ok=True)
     args.db.touch(mode=0o600, exist_ok=True)
     with closing(sqlite3.connect(args.db)) as db:
-        db.executescript(SCHEMA)
+        initialize_database(db)
         if args.command == "add-account":
             password = getpass.getpass("Password: ")
             if password != getpass.getpass("Confirm password: "):
