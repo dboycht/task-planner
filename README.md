@@ -31,6 +31,13 @@ Android 任务计划应用：添加任务并指定开始时间、截止日期、
 gradle assembleDebug   # 或在 Android Studio 中打开
 ```
 
+## Windows 客户端（开发中）
+
+最小 Windows 客户端复用 `sync-server/` 的本地同步 API（账号登录、任务增删改查、增量游标、
+幂等与版本冲突），支持离线浏览/操作、持久化待上传队列、离线重启恢复、联网自动补传与冲突处理。
+技术栈为 C# + WinForms（.NET 9），源码在 `windows/`。
+构建、启动与双会话验收命令见 `windows/README.md`。
+
 ## 版本
 
 版本号单一来源：`app/build.gradle.kts` 的 `versionName`（此处不重复抄写，避免两处漂移）。

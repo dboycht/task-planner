@@ -14,14 +14,19 @@ sessions. Run it with assertions enabled, as shown.
 
 | Request | Input and result |
 | --- | --- |
-| `POST /v1/login` | JSON `account` and `password`. Returns a session `token` and expiration in Unix seconds. |
+| `POST /v1/login` | JSON `account` and `password`. Returns a session `token`, expiration in Unix seconds, and `databaseId`. |
 | `GET /v1/tasks/{uuid}` | Returns the current live task. |
 | `PUT /v1/tasks/{uuid}` | JSON `operationId` (UUID), `baseVersion` (0 for create), and `patch` (changed fields). Returns the resulting task. |
 | `DELETE /v1/tasks/{uuid}` | JSON `operationId` and `baseVersion`. Returns a deletion marker. |
-| `GET /v1/changes?after=0` | Returns ordered snapshots, including deletion markers, plus `cursor` and `hasMore`. Save the returned cursor after applying the page and continue while `hasMore` is true. |
+| `GET /v1/changes?after=0` | Returns ordered snapshots, including deletion markers, plus `cursor`, `hasMore`, and `databaseId`. Save the returned cursor after applying the page and continue while `hasMore` is true. |
 
 Send `Authorization: Bearer <token>` after login. The server obtains the account
-from the session. Keep cursors scoped to the account and database instance.
+from the session. `databaseId` is stored in the SQLite database: it stays the same
+across server restarts on the same file and changes when the database is rebuilt.
+Keep cursors and local caches scoped to the server, account, and database instance.
+`initialize_database(db)` creates the schema and the instance id; clients that do
+not receive a `databaseId` must treat the backend as incompatible instead of
+reusing an old cache.
 Timestamps on tasks are Unix milliseconds. The server assigns creation and
 update timestamps. Reminder entries use `anchor` (`START` or `DUE`) and
 `offsetMinutes`.

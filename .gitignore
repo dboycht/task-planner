@@ -31,6 +31,15 @@ _research/
 _scratch/
 capture/
 
+# .NET / Windows 客户端构建产物
+windows/**/bin/
+windows/**/obj/
+.vs/
+*.user
+
+# 本地测试数据库与临时文件
+/.tmp/
+
 # OS
 .DS_Store
 Thumbs.db
