@@ -7,11 +7,23 @@ public sealed class AccountState
 {
     public long Cursor { get; set; }
     public Dictionary<string, TaskDto> Tasks { get; set; } = new();
+    public List<PendingOperation> Pending { get; set; } = new();
+    public Dictionary<string, TaskConflict> Conflicts { get; set; } = new();
+}
+
+public sealed class SavedSession
+{
+    public string ServerUrl { get; set; } = "";
+    public string Account { get; set; } = "";
+    public string DatabaseId { get; set; } = "";
+    public string Token { get; set; } = "";
+    public long ExpiresAt { get; set; }
 }
 
 public sealed class LocalState
 {
     public Dictionary<string, AccountState> Accounts { get; set; } = new();
+    public SavedSession? LastSession { get; set; }
 }
 
 public sealed class DataDirectoryInUseException : Exception

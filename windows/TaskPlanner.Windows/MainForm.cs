@@ -9,6 +9,8 @@ public sealed class MainForm : Form
     private readonly ClientOptions _options;
     private SyncSession? _session;
     private bool _busy;
+    private readonly System.Windows.Forms.Timer _syncTimer = new() { Interval = 2000 };
+    private bool _autoSyncRunning;
 
     private readonly Panel _loginPanel = new() { Dock = DockStyle.Fill };
     private readonly Panel _mainPanel = new() { Dock = DockStyle.Fill };
@@ -23,8 +25,10 @@ public sealed class MainForm : Form
     private readonly Button _refreshButton = new() { Text = "刷新", Width = 80, Height = 30 };
     private readonly Button _completeButton = new() { Text = "完成", Width = 80, Height = 30 };
     private readonly Button _deleteButton = new() { Text = "删除", Width = 80, Height = 30 };
+    private readonly Button _conflictButton = new() { Text = "处理冲突", Width = 90, Height = 30 };
     private readonly Button _logoutButton = new() { Text = "退出登录", Width = 90, Height = 30 };
     private readonly Button _aboutButton = new() { Text = "关于", Width = 70, Height = 30 };
+    private readonly Label _queueLabel = new() { AutoSize = true, Margin = new Padding(12, 6, 0, 0) };
 
     private readonly TextBox _titleBox = new() { Width = 260, PlaceholderText = "任务标题" };
     private readonly TextBox _descriptionBox = new() { Width = 360, PlaceholderText = "描述（可选）" };
@@ -67,11 +71,23 @@ public sealed class MainForm : Form
         _createButton.Click += async (_, _) => await CreateAsync();
         _completeButton.Click += async (_, _) => await CompleteAsync();
         _deleteButton.Click += async (_, _) => await DeleteAsync();
+        _conflictButton.Click += async (_, _) => await ResolveConflictAsync();
         _logoutButton.Click += (_, _) => Logout();
         _aboutButton.Click += (_, _) => ShowAbout();
         _listView.SelectedIndexChanged += (_, _) => UpdateButtons();
-        FormClosed += (_, _) => _session?.Dispose();
-        Shown += (_, _) => UpdateButtons();
+        _syncTimer.Tick += async (_, _) => await AutoSyncTickAsync();
+        _syncTimer.Start();
+        FormClosed += (_, _) =>
+        {
+            _syncTimer.Stop();
+            _syncTimer.Dispose();
+            _session?.Dispose();
+        };
+        Shown += async (_, _) =>
+        {
+            UpdateButtons();
+            await TryRestoreSavedSessionAsync();
+        };
     }
 
     private void BuildLoginPanel()
@@ -117,8 +133,10 @@ public sealed class MainForm : Form
         top.Controls.Add(_refreshButton);
         top.Controls.Add(_completeButton);
         top.Controls.Add(_deleteButton);
+        top.Controls.Add(_conflictButton);
         top.Controls.Add(_logoutButton);
         top.Controls.Add(_aboutButton);
+        top.Controls.Add(_queueLabel);
 
         var createRow = new FlowLayoutPanel
         {
@@ -132,11 +150,12 @@ public sealed class MainForm : Form
         createRow.Controls.Add(_descriptionBox);
         createRow.Controls.Add(_createButton);
 
-        _listView.Columns.Add("标题", 280);
-        _listView.Columns.Add("状态", 80);
-        _listView.Columns.Add("描述", 300);
-        _listView.Columns.Add("版本", 60);
-        _listView.Columns.Add("更新时间", 150);
+        _listView.Columns.Add("标题", 240);
+        _listView.Columns.Add("状态", 70);
+        _listView.Columns.Add("同步", 95);
+        _listView.Columns.Add("描述", 250);
+        _listView.Columns.Add("版本", 55);
+        _listView.Columns.Add("更新时间", 135);
 
         var layout = new TableLayoutPanel
         {
@@ -181,18 +200,18 @@ public sealed class MainForm : Form
 
         _busy = true;
         UpdateButtons();
-        _loginStatus.Text = "正在登录并同步...";
+        _loginStatus.Text = "正在登录...";
         try
         {
             _session?.Dispose();
-            _session = new SyncSession(server, _options.DataDirectory);
-            await _session.LoginAsync(account, password);
-            var result = await _session.RefreshAsync();
+            var session = new SyncSession(server, _options.DataDirectory);
+            _session = session;
+            await session.LoginAsync(account, password);
             _passwordBox.Clear();
             _loginStatus.Text = "";
             ShowMain();
             UpdateList();
-            SetStatus($"已登录 {_session.Account}：刷新 {result.Applied} 条变更（{result.Pages} 页），本地共 {_session.Tasks.Count} 条任务。");
+            await InitialSyncAfterSessionAsync(session, $"已登录 {session.Account}");
         }
         catch (Exception ex)
         {
@@ -207,9 +226,9 @@ public sealed class MainForm : Form
         }
     }
 
-    private async Task RefreshAsync()
+    private async Task TryRestoreSavedSessionAsync()
     {
-        if (_session is not { IsLoggedIn: true } session)
+        if (_busy || _session is not null)
         {
             return;
         }
@@ -217,9 +236,128 @@ public sealed class MainForm : Form
         UpdateButtons();
         try
         {
+            var session = new SyncSession(_options.ServerUrl, _options.DataDirectory);
+            if (!session.TryRestoreSavedSession())
+            {
+                session.Dispose();
+                return;
+            }
+            _session = session;
+            ShowMain();
+            UpdateList();
+            await InitialSyncAfterSessionAsync(session, $"已恢复上次登录 {session.Account}");
+        }
+        catch (DataDirectoryInUseException ex)
+        {
+            _loginStatus.Text = ex.Message;
+        }
+        catch (Exception ex)
+        {
+            _session?.Dispose();
+            _session = null;
+            _loginStatus.Text = FriendlyMessage(ex);
+        }
+        finally
+        {
+            _busy = false;
+            UpdateButtons();
+        }
+    }
+
+    private async Task InitialSyncAfterSessionAsync(SyncSession session, string prefix)
+    {
+        var messages = new List<string>();
+        FlushResult? flush = null;
+        try
+        {
+            flush = await session.FlushAsync();
+            if (flush.AuthExpired)
+            {
+                HandleAuthExpired();
+                return;
+            }
+            if (flush.Completed > 0)
+            {
+                messages.Add($"补传 {flush.Completed} 笔");
+            }
+            if (flush.SkippedForBackoff)
+            {
+                messages.Add("正在等待网络退避重试");
+            }
+        }
+        catch (Exception ex)
+        {
+            messages.Add(FriendlyMessage(ex));
+        }
+
+        if (flush is { TransientFailure: true })
+        {
+            messages.Add("离线模式：网络不可用，待同步操作将自动重试");
+        }
+        else
+        {
+            try
+            {
+                var result = await session.RefreshAsync();
+                messages.Add($"刷新 {result.Applied} 条变更（{result.Pages} 页）");
+            }
+            catch (ApiException ex) when (ex.StatusCode == 401)
+            {
+                HandleAuthExpired();
+                return;
+            }
+            catch (Exception ex)
+            {
+                messages.Add("离线模式：" + FriendlyMessage(ex));
+            }
+        }
+
+        if (session.TokenExpired)
+        {
+            messages.Add("登录令牌可能已过期，联网后如提示请重新登录");
+        }
+        if (session.RetainedPendingCount > 0)
+        {
+            messages.Add($"另有旧数据库实例的 {session.RetainedPendingCount} 笔待同步操作已保留，未发送到当前库");
+        }
+        UpdateList();
+        SetStatus($"{prefix}：{string.Join("；", messages)}；本地共 {session.Tasks.Count} 条任务。{SyncSummary(session)}");
+    }
+
+    private async Task RefreshAsync()
+    {
+        if (_busy || _session is not { IsLoggedIn: true } session)
+        {
+            return;
+        }
+        _busy = true;
+        UpdateButtons();
+        try
+        {
+            var flush = await session.FlushAsync(force: true);
+            if (flush.AuthExpired)
+            {
+                HandleAuthExpired();
+                return;
+            }
+            if (flush.TransientFailure)
+            {
+                UpdateList();
+                SetStatus($"网络不可用：刷新失败，待同步 {flush.Pending} 笔将在恢复后自动重试。{SyncSummary(session)}");
+                return;
+            }
             var result = await session.RefreshAsync();
             UpdateList();
-            SetStatus($"已刷新：{result.Applied} 条变更（{result.Pages} 页），本地共 {session.Tasks.Count} 条任务。");
+            var parts = new List<string> { $"刷新 {result.Applied} 条变更（{result.Pages} 页）" };
+            if (flush.Completed > 0)
+            {
+                parts.Add($"补传 {flush.Completed} 笔");
+            }
+            SetStatus($"已刷新：{string.Join("，", parts)}，本地共 {session.Tasks.Count} 条任务。{SyncSummary(session)}");
+        }
+        catch (ApiException ex) when (ex.StatusCode == 401)
+        {
+            HandleAuthExpired();
         }
         catch (Exception ex)
         {
@@ -234,7 +372,7 @@ public sealed class MainForm : Form
 
     private async Task CreateAsync()
     {
-        if (_session is not { IsLoggedIn: true } session)
+        if (_busy || _session is not { IsLoggedIn: true } session)
         {
             return;
         }
@@ -253,7 +391,11 @@ public sealed class MainForm : Form
             _titleBox.Clear();
             _descriptionBox.Clear();
             UpdateList();
-            SetStatus($"已创建任务「{created.Title}」（版本 {created.Version}）。");
+            SetStatus(OperationStatus(session, created.Id, $"已创建任务「{created.Title}」"));
+        }
+        catch (ApiException ex) when (ex.StatusCode == 401)
+        {
+            HandleAuthExpired();
         }
         catch (Exception ex)
         {
@@ -268,7 +410,7 @@ public sealed class MainForm : Form
 
     private async Task CompleteAsync()
     {
-        if (_session is not { IsLoggedIn: true } session)
+        if (_busy || _session is not { IsLoggedIn: true } session)
         {
             return;
         }
@@ -284,7 +426,11 @@ public sealed class MainForm : Form
         {
             var updated = await session.CompleteAsync(task);
             UpdateList();
-            SetStatus($"已完成任务「{updated.Title}」。");
+            SetStatus(OperationStatus(session, task.Id, $"已完成任务「{updated.Title}」"));
+        }
+        catch (ApiException ex) when (ex.StatusCode == 401)
+        {
+            HandleAuthExpired();
         }
         catch (Exception ex)
         {
@@ -299,7 +445,7 @@ public sealed class MainForm : Form
 
     private async Task DeleteAsync()
     {
-        if (_session is not { IsLoggedIn: true } session)
+        if (_busy || _session is not { IsLoggedIn: true } session)
         {
             return;
         }
@@ -325,7 +471,11 @@ public sealed class MainForm : Form
         {
             await session.DeleteAsync(task);
             UpdateList();
-            SetStatus($"已删除任务「{task.Title}」。");
+            SetStatus(OperationStatus(session, task.Id, $"已删除任务「{task.Title}」"));
+        }
+        catch (ApiException ex) when (ex.StatusCode == 401)
+        {
+            HandleAuthExpired();
         }
         catch (Exception ex)
         {
@@ -336,6 +486,136 @@ public sealed class MainForm : Form
             _busy = false;
             UpdateButtons();
         }
+    }
+
+    private async Task AutoSyncTickAsync()
+    {
+        if (_autoSyncRunning || _busy)
+        {
+            return;
+        }
+        if (_session is not { IsLoggedIn: true } session)
+        {
+            return;
+        }
+        if (!session.HasRunnablePending)
+        {
+            UpdateQueueLabel();
+            return;
+        }
+
+        _autoSyncRunning = true;
+        try
+        {
+            var result = await session.FlushAsync();
+            if (!ReferenceEquals(_session, session))
+            {
+                return;
+            }
+            if (result.AuthExpired)
+            {
+                HandleAuthExpired();
+                return;
+            }
+            if (result.Completed > 0 || result.Conflicts > 0)
+            {
+                UpdateList();
+                var parts = new List<string>();
+                if (result.Completed > 0)
+                {
+                    parts.Add($"自动补传 {result.Completed} 笔");
+                }
+                if (result.Conflicts > 0)
+                {
+                    parts.Add("存在冲突，请选中任务后点击「处理冲突」");
+                }
+                SetStatus(string.Join("；", parts) + "。" + SyncSummary(session));
+            }
+            else if (result.TransientFailure)
+            {
+                SetStatus($"网络不可用：待同步 {result.Pending} 笔，稍后自动重试。{SyncSummary(session)}");
+            }
+        }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(_session, session))
+            {
+                SetStatus(FriendlyMessage(ex));
+            }
+        }
+        finally
+        {
+            _autoSyncRunning = false;
+        }
+    }
+
+    private async Task ResolveConflictAsync()
+    {
+        if (_busy || _session is not { IsLoggedIn: true } session)
+        {
+            return;
+        }
+        if (SelectedTask() is not { } task)
+        {
+            return;
+        }
+        var conflict = session.GetConflict(task.Id);
+        if (conflict is null)
+        {
+            return;
+        }
+        var pending = session.CountPendingForTask(task.Id);
+        var detail = conflict.Reason switch
+        {
+            "version_conflict" => $"云端已有更新版本（v{conflict.Remote?.Version ?? 0}）。",
+            "remote_deleted" => "任务已在云端删除。",
+            "task_not_found" => "云端找不到该任务。",
+            _ => conflict.Message,
+        };
+        var choice = MessageBox.Show(
+            this,
+            $"任务「{task.Title}」存在同步冲突：{detail}\n本地还有 {pending} 笔待同步操作。\n\n"
+            + "选择「是」：放弃本地待同步操作，采用云端当前状态（云端无内容时移除本地任务）。\n"
+            + "选择「否」：保留本地待同步操作，稍后处理。",
+            "处理冲突",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Warning);
+        if (choice != DialogResult.Yes)
+        {
+            return;
+        }
+        _busy = true;
+        UpdateButtons();
+        try
+        {
+            await session.ResolveConflictWithRemoteAsync(task.Id);
+            UpdateList();
+            SetStatus($"已按云端状态处理任务「{task.Title}」的冲突。{SyncSummary(session)}");
+        }
+        catch (Exception ex)
+        {
+            HandleException(ex);
+        }
+        finally
+        {
+            _busy = false;
+            UpdateButtons();
+        }
+    }
+
+    private void HandleAuthExpired(string? message = null)
+    {
+        if (IsDisposed)
+        {
+            return;
+        }
+        MessageBox.Show(
+            this,
+            message ?? "登录已过期，请重新登录。待同步操作已保留，重新登录同账号后会继续补传。",
+            "登录失效",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Warning);
+        Logout();
     }
 
     private void Logout()
@@ -355,6 +635,7 @@ public sealed class MainForm : Form
         _loginPanel.Visible = false;
         _mainPanel.Visible = true;
         _accountLabel.Text = $"账号：{_session.Account}    服务器：{_session.ServerUrl}";
+        UpdateQueueLabel();
         UpdateButtons();
     }
 
@@ -364,6 +645,7 @@ public sealed class MainForm : Form
         _loginPanel.Visible = true;
         _listView.Items.Clear();
         _statusLabel.Text = "";
+        _queueLabel.Text = "";
         _passwordBox.Clear();
         _passwordBox.Focus();
         UpdateButtons();
@@ -375,14 +657,15 @@ public sealed class MainForm : Form
         try
         {
             _listView.Items.Clear();
-            if (_session is { IsLoggedIn: true })
+            if (_session is { IsLoggedIn: true } session)
             {
-                foreach (var task in _session.ActiveTasks)
+                foreach (var task in session.ActiveTasks)
                 {
                     var item = new ListViewItem(new[]
                     {
                         task.Title,
-                        StatusText(task.Status),
+                        task.Deleted ? "已删除" : StatusText(task.Status),
+                        session.GetTaskSyncLabel(task.Id),
                         OneLine(task.Description),
                         task.Version.ToString(CultureInfo.InvariantCulture),
                         FormatUnixMs(task.UpdatedAt),
@@ -398,28 +681,38 @@ public sealed class MainForm : Form
         {
             _listView.EndUpdate();
         }
+        UpdateQueueLabel();
         UpdateButtons();
+    }
+
+    private void UpdateQueueLabel()
+    {
+        _queueLabel.Text = _session is { IsLoggedIn: true } session
+            ? $"待同步 {session.PendingCount} 笔 · 冲突 {session.ConflictCount} 个"
+            : "";
     }
 
     private void UpdateButtons()
     {
         var loggedIn = _session is { IsLoggedIn: true };
-        var hasSelection = _listView.SelectedItems.Count == 1;
+        var selected = SelectedTask();
+        var selectedConflict = selected is not null && _session?.GetConflict(selected.Id) is not null;
+        var canOperate = !_busy && loggedIn && selected is { Deleted: false } && !selectedConflict;
         _loginButton.Enabled = !_busy;
         _refreshButton.Enabled = !_busy && loggedIn;
         _createButton.Enabled = !_busy && loggedIn;
         _logoutButton.Enabled = !_busy && loggedIn;
         _aboutButton.Enabled = !_busy;
-        _completeButton.Enabled = !_busy && loggedIn && hasSelection;
-        _deleteButton.Enabled = !_busy && loggedIn && hasSelection;
+        _completeButton.Enabled = canOperate && selected is { Status: not "DONE" };
+        _deleteButton.Enabled = canOperate;
+        _conflictButton.Enabled = !_busy && loggedIn && selectedConflict;
     }
 
     private void HandleException(Exception ex)
     {
         if (ex is ApiException { StatusCode: 401 })
         {
-            MessageBox.Show(this, "登录已过期，请重新登录。", "登录失效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            Logout();
+            HandleAuthExpired();
             return;
         }
 
@@ -428,7 +721,7 @@ public sealed class MainForm : Form
         {
             MessageBox.Show(
                 this,
-                "任务已被其他客户端修改：请点击「刷新」获取最新数据。当前输入已保留。",
+                "任务已被其他客户端修改，本地待同步操作已保留。请选中该任务点击「处理冲突」。",
                 "版本冲突",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Warning);
@@ -437,7 +730,7 @@ public sealed class MainForm : Form
         {
             MessageBox.Show(
                 this,
-                "任务已被其他端删除：请点击「刷新」更新列表。",
+                "任务已被其他端删除，本地待同步内容已保留。请选中该任务点击「处理冲突」。",
                 "任务已删除",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Warning);
@@ -452,6 +745,23 @@ public sealed class MainForm : Form
         _listView.SelectedItems.Count == 1 ? _listView.SelectedItems[0].Tag as TaskDto : null;
 
     private void SetStatus(string text) => _statusLabel.Text = text;
+
+    private static string SyncSummary(SyncSession session) =>
+        $"待同步 {session.PendingCount} 笔，冲突 {session.ConflictCount} 个。";
+
+    private static string OperationStatus(SyncSession session, string taskId, string successText)
+    {
+        if (session.GetConflict(taskId) is not null)
+        {
+            return $"{successText}：已保存在本地，但与云端冲突，请选中任务后点击「处理冲突」。{SyncSummary(session)}";
+        }
+        var pending = session.CountPendingForTask(taskId);
+        if (pending > 0)
+        {
+            return $"{successText}：已保存在本地，待同步（{pending} 笔）。{SyncSummary(session)}";
+        }
+        return $"{successText}。{SyncSummary(session)}";
+    }
 
     private static string StatusText(string status) => status switch
     {

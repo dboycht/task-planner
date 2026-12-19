@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
 
 namespace TaskPlanner.Sync;
@@ -37,7 +38,8 @@ public sealed class ApiClient : IDisposable
             ["account"] = account,
             ["password"] = password,
         };
-        using var response = await SendAsync(HttpMethod.Post, "v1/login", body, withAuth: false, ct: ct);
+        var payload = JsonSerializer.SerializeToUtf8Bytes(body, JsonOptions);
+        using var response = await SendAsync(HttpMethod.Post, "v1/login", payload, withAuth: false, ct: ct);
         var result = await ReadAsync<LoginResult>(response, ct);
         Token = result.Token;
         return result;
@@ -68,8 +70,7 @@ public sealed class ApiClient : IDisposable
             ["baseVersion"] = baseVersion,
             ["patch"] = patch,
         };
-        using var response = await SendAsync(HttpMethod.Put, $"v1/tasks/{Uri.EscapeDataString(id)}", body, ct: ct);
-        return await ReadAsync<TaskDto>(response, ct);
+        return await PutTaskJsonAsync(id, JsonSerializer.Serialize(body, JsonOptions), ct);
     }
 
     public async Task<TaskDto> DeleteTaskAsync(
@@ -83,18 +84,38 @@ public sealed class ApiClient : IDisposable
             ["operationId"] = operationId,
             ["baseVersion"] = baseVersion,
         };
-        using var response = await SendAsync(HttpMethod.Delete, $"v1/tasks/{Uri.EscapeDataString(id)}", body, ct: ct);
+        return await DeleteTaskJsonAsync(id, JsonSerializer.Serialize(body, JsonOptions), ct);
+    }
+
+    public async Task<TaskDto> PutTaskJsonAsync(string id, string requestJson, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(requestJson))
+        {
+            throw new ArgumentException("请求内容不能为空", nameof(requestJson));
+        }
+        var payload = Encoding.UTF8.GetBytes(requestJson);
+        using var response = await SendAsync(HttpMethod.Put, $"v1/tasks/{Uri.EscapeDataString(id)}", payload, ct: ct);
+        return await ReadAsync<TaskDto>(response, ct);
+    }
+
+    public async Task<TaskDto> DeleteTaskJsonAsync(string id, string requestJson, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(requestJson))
+        {
+            throw new ArgumentException("请求内容不能为空", nameof(requestJson));
+        }
+        var payload = Encoding.UTF8.GetBytes(requestJson);
+        using var response = await SendAsync(HttpMethod.Delete, $"v1/tasks/{Uri.EscapeDataString(id)}", payload, ct: ct);
         return await ReadAsync<TaskDto>(response, ct);
     }
 
     private async Task<HttpResponseMessage> SendAsync(
         HttpMethod method,
         string path,
-        object? body,
+        byte[]? payload,
         bool withAuth = true,
         CancellationToken ct = default)
     {
-        var payload = body is null ? null : JsonSerializer.SerializeToUtf8Bytes(body, JsonOptions);
         var currentMethod = method;
         var currentUri = new Uri(_http.BaseAddress!, path);
         for (var redirects = 0; ; redirects++)

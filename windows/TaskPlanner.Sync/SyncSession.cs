@@ -1,3 +1,6 @@
+using System.Net.Sockets;
+using System.Text.Json;
+
 namespace TaskPlanner.Sync;
 
 public sealed class RefreshResult
@@ -7,16 +10,36 @@ public sealed class RefreshResult
     public long Cursor { get; init; }
 }
 
+public sealed class FlushResult
+{
+    public int Attempted { get; init; }
+    public int Completed { get; init; }
+    public int Pending { get; init; }
+    public int Conflicts { get; init; }
+    public bool TransientFailure { get; init; }
+    public bool AuthExpired { get; init; }
+    public bool SkippedForBackoff { get; init; }
+    public DateTimeOffset? NextRetryAt { get; init; }
+}
+
 public sealed class SyncSession : IDisposable
 {
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly int[] BackoffSeconds = { 2, 5, 10, 30, 60 };
+
     private readonly LocalStateStore _store;
+    private readonly SemaphoreSlim _gate = new(1, 1);
     private AccountState? _state;
     private string _accountKey = "";
+    private int _consecutiveTransientFailures;
+    private DateTimeOffset _nextRetryUtc = DateTimeOffset.MinValue;
+    private bool _disposed;
 
-    public ApiClient Api { get; }
-    public string ServerUrl { get; }
+    public ApiClient Api { get; private set; }
+    public string ServerUrl { get; private set; }
     public string Account { get; private set; } = "";
     public string DatabaseId { get; private set; } = "";
+    public long TokenExpiresAt { get; private set; }
 
     public SyncSession(string serverUrl, string dataDirectory)
     {
@@ -29,16 +52,58 @@ public sealed class SyncSession : IDisposable
 
     public bool IsLoggedIn => _state is not null && !string.IsNullOrEmpty(Account);
 
+    public bool TokenExpired => TokenExpiresAt > 0 && TokenExpiresAt <= DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
     public long Cursor => RequireState().Cursor;
 
     public IReadOnlyDictionary<string, TaskDto> Tasks => RequireState().Tasks;
 
-    public IReadOnlyList<TaskDto> ActiveTasks => RequireState().Tasks.Values
-        .Where(task => !task.Deleted)
-        .OrderBy(task => task.Status == "DONE" ? 1 : 0)
-        .ThenByDescending(task => task.UpdatedAt)
-        .ThenBy(task => task.Title, StringComparer.Ordinal)
-        .ToList();
+    public int PendingCount => RequireState().Pending.Count;
+
+    public int ConflictCount => RequireState().Conflicts.Count;
+
+    public bool HasRunnablePending
+    {
+        get
+        {
+            var state = RequireState();
+            return state.Pending.Any(op => !state.Conflicts.ContainsKey(op.TaskId));
+        }
+    }
+
+    public DateTimeOffset NextRetryUtc => _nextRetryUtc;
+
+    public IReadOnlyList<TaskDto> ActiveTasks
+    {
+        get
+        {
+            var state = RequireState();
+            return state.Tasks.Values
+                .Where(task => !task.Deleted || HasPendingOrConflict(state, task.Id))
+                .OrderBy(task => task.Deleted ? 2 : task.Status == "DONE" ? 1 : 0)
+                .ThenByDescending(task => task.UpdatedAt)
+                .ThenBy(task => task.Title, StringComparer.Ordinal)
+                .ToList();
+        }
+    }
+
+    public int RetainedPendingCount
+    {
+        get
+        {
+            if (string.IsNullOrEmpty(Account))
+            {
+                return 0;
+            }
+            var prefix = ServerUrl + "|";
+            var suffix = "|" + Account;
+            return _store.State.Accounts
+                .Where(pair => pair.Key != _accountKey
+                    && pair.Key.StartsWith(prefix, StringComparison.Ordinal)
+                    && pair.Key.EndsWith(suffix, StringComparison.Ordinal))
+                .Sum(pair => pair.Value.Pending.Count);
+        }
+    }
 
     public async Task LoginAsync(string account, string password, CancellationToken ct = default)
     {
@@ -47,16 +112,74 @@ public sealed class SyncSession : IDisposable
             throw new ArgumentException("账号不能为空", nameof(account));
         if (string.IsNullOrEmpty(password))
             throw new ArgumentException("密码不能为空", nameof(password));
-        var login = await Api.LoginAsync(trimmed, password, ct);
-        if (string.IsNullOrWhiteSpace(login.DatabaseId))
+        await _gate.WaitAsync(ct);
+        try
         {
-            Api.Token = null;
-            throw new ApiException(0, "missing_database_id");
+            var login = await Api.LoginAsync(trimmed, password, ct);
+            if (string.IsNullOrWhiteSpace(login.DatabaseId))
+            {
+                Api.Token = null;
+                throw new ApiException(0, "missing_database_id");
+            }
+            Account = trimmed;
+            DatabaseId = login.DatabaseId;
+            TokenExpiresAt = login.ExpiresAt;
+            _accountKey = BuildKey(trimmed, DatabaseId);
+            _state = _store.GetAccount(_accountKey);
+            _store.State.LastSession = new SavedSession
+            {
+                ServerUrl = ServerUrl,
+                Account = Account,
+                DatabaseId = DatabaseId,
+                Token = Api.Token ?? "",
+                ExpiresAt = login.ExpiresAt,
+            };
+            _store.Save();
+            ResetBackoff();
         }
-        Account = trimmed;
-        DatabaseId = login.DatabaseId;
-        _accountKey = $"{ServerUrl}|{DatabaseId}|{trimmed}";
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public bool TryRestoreSavedSession()
+    {
+        var saved = _store.State.LastSession;
+        if (saved is null
+            || string.IsNullOrWhiteSpace(saved.ServerUrl)
+            || string.IsNullOrWhiteSpace(saved.Account)
+            || string.IsNullOrWhiteSpace(saved.DatabaseId)
+            || string.IsNullOrWhiteSpace(saved.Token))
+        {
+            return false;
+        }
+
+        var normalized = saved.ServerUrl.Trim().TrimEnd('/');
+        if (!string.Equals(normalized, ServerUrl, StringComparison.OrdinalIgnoreCase))
+        {
+            ApiClient candidate;
+            try
+            {
+                candidate = new ApiClient(normalized);
+            }
+            catch (ArgumentException)
+            {
+                return false;
+            }
+            Api.Dispose();
+            Api = candidate;
+            ServerUrl = normalized;
+        }
+
+        Api.Token = saved.Token;
+        Account = saved.Account;
+        DatabaseId = saved.DatabaseId;
+        TokenExpiresAt = saved.ExpiresAt;
+        _accountKey = BuildKey(Account, DatabaseId);
         _state = _store.GetAccount(_accountKey);
+        ResetBackoff();
+        return true;
     }
 
     public void Logout()
@@ -64,11 +187,245 @@ public sealed class SyncSession : IDisposable
         Api.Token = null;
         Account = "";
         DatabaseId = "";
+        TokenExpiresAt = 0;
         _state = null;
         _accountKey = "";
+        if (_store.State.LastSession is not null)
+        {
+            _store.State.LastSession = null;
+            _store.Save();
+        }
+        ResetBackoff();
     }
 
     public async Task<RefreshResult> RefreshAsync(CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            return await RefreshCoreAsync(ct);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<FlushResult> FlushAsync(bool force = false, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            return await FlushCoreAsync(force, ct);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<TaskDto> CreateAsync(string title, string description, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var state = RequireState();
+            var trimmed = title.Trim();
+            if (trimmed.Length == 0)
+                throw new ArgumentException("标题不能为空", nameof(title));
+            var now = NowMs();
+            var id = Guid.NewGuid().ToString();
+            var operationId = Guid.NewGuid().ToString();
+            var descriptionValue = description ?? "";
+            var requestJson = JsonSerializer.Serialize(new Dictionary<string, object?>
+            {
+                ["operationId"] = operationId,
+                ["baseVersion"] = 0L,
+                ["patch"] = new Dictionary<string, object?>
+                {
+                    ["title"] = trimmed,
+                    ["description"] = descriptionValue,
+                },
+            }, JsonOptions);
+            var local = new TaskDto
+            {
+                Id = id,
+                Title = trimmed,
+                Description = descriptionValue,
+                Status = "TODO",
+                Priority = 50,
+                Version = 1,
+                CreatedAt = now,
+                UpdatedAt = now,
+            };
+            state.Tasks[id] = local;
+            state.Pending.Add(new PendingOperation
+            {
+                OperationId = operationId,
+                TaskId = id,
+                Method = "PUT",
+                BaseVersion = 0,
+                RequestJson = requestJson,
+                CreatedAt = now,
+            });
+            _store.Save();
+            var result = await FlushCoreAsync(false, ct);
+            if (result.AuthExpired)
+                throw new ApiException(401, "invalid_session");
+            return state.Tasks.TryGetValue(id, out var current) ? current : local;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<TaskDto> CompleteAsync(TaskDto task, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var state = RequireState();
+            var local = RequireLocalTask(state, task.Id);
+            if (local.Deleted)
+                throw new InvalidOperationException("已标记删除的任务不能再完成");
+            if (local.Status == "DONE")
+                return local;
+            var now = NowMs();
+            var operationId = Guid.NewGuid().ToString();
+            var baseVersion = local.Version;
+            var requestJson = JsonSerializer.Serialize(new Dictionary<string, object?>
+            {
+                ["operationId"] = operationId,
+                ["baseVersion"] = baseVersion,
+                ["patch"] = new Dictionary<string, object?> { ["status"] = "DONE" },
+            }, JsonOptions);
+            local.Version = baseVersion + 1;
+            local.Status = "DONE";
+            local.CompletedAt = now;
+            local.UpdatedAt = now;
+            state.Pending.Add(new PendingOperation
+            {
+                OperationId = operationId,
+                TaskId = task.Id,
+                Method = "PUT",
+                BaseVersion = baseVersion,
+                RequestJson = requestJson,
+                CreatedAt = now,
+            });
+            _store.Save();
+            var result = await FlushCoreAsync(false, ct);
+            if (result.AuthExpired)
+                throw new ApiException(401, "invalid_session");
+            return state.Tasks.TryGetValue(task.Id, out var current) ? current : local;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task DeleteAsync(TaskDto task, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var state = RequireState();
+            var local = RequireLocalTask(state, task.Id);
+            if (local.Deleted)
+                return;
+            var now = NowMs();
+            var operationId = Guid.NewGuid().ToString();
+            var baseVersion = local.Version;
+            var requestJson = JsonSerializer.Serialize(new Dictionary<string, object?>
+            {
+                ["operationId"] = operationId,
+                ["baseVersion"] = baseVersion,
+            }, JsonOptions);
+            local.Version = baseVersion + 1;
+            local.Deleted = true;
+            local.UpdatedAt = now;
+            state.Pending.Add(new PendingOperation
+            {
+                OperationId = operationId,
+                TaskId = task.Id,
+                Method = "DELETE",
+                BaseVersion = baseVersion,
+                RequestJson = requestJson,
+                CreatedAt = now,
+            });
+            _store.Save();
+            var result = await FlushCoreAsync(false, ct);
+            if (result.AuthExpired)
+                throw new ApiException(401, "invalid_session");
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task ResolveConflictWithRemoteAsync(string taskId, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var state = RequireState();
+            if (!state.Conflicts.Remove(taskId, out var conflict))
+            {
+                return;
+            }
+            var operations = state.Pending.Where(op => op.TaskId == taskId).ToList();
+            var startedLocal = operations.Count > 0 && operations[0].BaseVersion == 0;
+            state.Pending.RemoveAll(op => op.TaskId == taskId);
+            if (conflict.Remote is not null)
+            {
+                if (conflict.Remote.Deleted)
+                    state.Tasks.Remove(taskId);
+                else
+                    state.Tasks[taskId] = conflict.Remote;
+            }
+            else if (startedLocal)
+            {
+                state.Tasks.Remove(taskId);
+            }
+            _store.Save();
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public TaskConflict? GetConflict(string taskId) =>
+        RequireState().Conflicts.TryGetValue(taskId, out var conflict) ? conflict : null;
+
+    public int CountPendingForTask(string taskId) =>
+        RequireState().Pending.Count(op => op.TaskId == taskId);
+
+    public string GetTaskSyncLabel(string taskId)
+    {
+        var state = RequireState();
+        if (state.Conflicts.TryGetValue(taskId, out var conflict))
+        {
+            return conflict.Reason switch
+            {
+                "version_conflict" => "冲突",
+                "remote_deleted" => "远端已删除",
+                "task_not_found" => "远端不存在",
+                _ => "同步失败",
+            };
+        }
+        if (state.Pending.Any(op => op.TaskId == taskId))
+        {
+            return state.Tasks.TryGetValue(taskId, out var local) && local.Deleted
+                ? "待同步删除"
+                : "待同步";
+        }
+        return "已同步";
+    }
+
+    private async Task<RefreshResult> RefreshCoreAsync(CancellationToken ct)
     {
         var state = RequireState();
         var pages = 0;
@@ -83,25 +440,29 @@ public sealed class SyncSession : IDisposable
             if (!string.Equals(page.DatabaseId, DatabaseId, StringComparison.Ordinal))
             {
                 // The server's SQLite database was rebuilt/replaced under the same address.
-                // Drop the old view and cursor and restart under the new instance's namespace.
+                // The old bucket (including its pending queue) is kept for later handling;
+                // the live view switches to the new database instance and fetches from cursor 0.
                 DatabaseId = page.DatabaseId;
-                _accountKey = $"{ServerUrl}|{DatabaseId}|{Account}";
+                _accountKey = BuildKey(Account, DatabaseId);
                 _state = _store.GetAccount(_accountKey);
+                if (_store.State.LastSession is not null
+                    && string.Equals(_store.State.LastSession.ServerUrl, ServerUrl, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(_store.State.LastSession.Account, Account, StringComparison.Ordinal))
+                {
+                    _store.State.LastSession.DatabaseId = DatabaseId;
+                    _store.State.LastSession.Token = Api.Token ?? "";
+                }
                 state = _state;
+                pages = 0;
+                applied = 0;
+                ResetBackoff();
                 continue;
             }
             pages++;
             foreach (var change in page.Changes)
             {
                 applied++;
-                if (change.Deleted)
-                {
-                    state.Tasks.Remove(change.Id);
-                }
-                else
-                {
-                    state.Tasks[change.Id] = change;
-                }
+                ApplyRemoteChange(state, change);
             }
             // Advance and persist the cursor only after the whole page has been applied.
             state.Cursor = page.Cursor;
@@ -111,58 +472,243 @@ public sealed class SyncSession : IDisposable
                 break;
             }
         }
+        ResetBackoff();
         return new RefreshResult { Pages = pages, Applied = applied, Cursor = state.Cursor };
     }
 
-    public async Task<TaskDto> CreateAsync(string title, string description, CancellationToken ct = default)
+    private void ApplyRemoteChange(AccountState state, TaskDto change)
     {
-        var state = RequireState();
-        var trimmed = title.Trim();
-        if (trimmed.Length == 0)
-            throw new ArgumentException("标题不能为空", nameof(title));
-        var id = Guid.NewGuid().ToString();
-        var created = await Api.PutTaskAsync(
-            id,
-            Guid.NewGuid().ToString(),
-            0,
-            new Dictionary<string, object?>
+        var hasPending = state.Pending.Any(op => op.TaskId == change.Id);
+        state.Conflicts.TryGetValue(change.Id, out var conflict);
+        if (hasPending || conflict is not null)
+        {
+            if (change.Deleted)
             {
-                ["title"] = trimmed,
-                ["description"] = description ?? "",
-            },
-            ct);
-        state.Tasks[created.Id] = created;
-        _store.Save();
-        return created;
+                state.Conflicts[change.Id] = new TaskConflict
+                {
+                    TaskId = change.Id,
+                    Reason = "remote_deleted",
+                    Message = "任务已在其他客户端删除；本地待同步内容已保留，未再重放。",
+                    Remote = change,
+                    RecordedAt = NowMs(),
+                };
+                _store.Save();
+            }
+            else if (conflict is not null
+                && conflict.Reason != "remote_deleted"
+                && (conflict.Remote is null || change.Version > conflict.Remote.Version))
+            {
+                conflict.Remote = change;
+            }
+            return;
+        }
+
+        if (change.Deleted)
+            state.Tasks.Remove(change.Id);
+        else
+            state.Tasks[change.Id] = change;
     }
 
-    public async Task<TaskDto> CompleteAsync(TaskDto task, CancellationToken ct = default)
+    private async Task<FlushResult> FlushCoreAsync(bool force, CancellationToken ct)
     {
         var state = RequireState();
-        var updated = await Api.PutTaskAsync(
-            task.Id,
-            Guid.NewGuid().ToString(),
-            task.Version,
-            new Dictionary<string, object?> { ["status"] = "DONE" },
-            ct);
-        state.Tasks[updated.Id] = updated;
-        _store.Save();
-        return updated;
+        if (state.Pending.Count == 0)
+        {
+            ResetBackoff();
+            return new FlushResult { Pending = 0, Conflicts = state.Conflicts.Count };
+        }
+        if (!force && DateTimeOffset.UtcNow < _nextRetryUtc)
+        {
+            return new FlushResult
+            {
+                SkippedForBackoff = true,
+                Pending = state.Pending.Count,
+                Conflicts = state.Conflicts.Count,
+                NextRetryAt = _nextRetryUtc,
+            };
+        }
+
+        var attempted = 0;
+        var completed = 0;
+        var transientFailure = false;
+        var authExpired = false;
+        var taskIds = state.Pending.Select(op => op.TaskId).Distinct().ToList();
+        foreach (var taskId in taskIds)
+        {
+            while (true)
+            {
+                var operation = state.Pending.FirstOrDefault(op => op.TaskId == taskId);
+                if (operation is null || state.Conflicts.ContainsKey(taskId))
+                {
+                    break;
+                }
+                attempted++;
+                try
+                {
+                    TaskDto envelope;
+                    if (operation.Method == "PUT")
+                        envelope = await Api.PutTaskJsonAsync(operation.TaskId, operation.RequestJson, ct);
+                    else if (operation.Method == "DELETE")
+                        envelope = await Api.DeleteTaskJsonAsync(operation.TaskId, operation.RequestJson, ct);
+                    else
+                        throw new InvalidOperationException("未知的待同步操作类型：" + operation.Method);
+
+                    state.Pending.Remove(operation);
+                    completed++;
+                    var hasRemaining = state.Pending.Any(op => op.TaskId == taskId);
+                    if (!hasRemaining)
+                    {
+                        if (envelope.Deleted)
+                            state.Tasks.Remove(taskId);
+                        else
+                            state.Tasks[taskId] = envelope;
+                        state.Conflicts.Remove(taskId);
+                    }
+                    _store.Save();
+                    ResetBackoff();
+                }
+                catch (ApiException ex) when (ex.StatusCode == 401)
+                {
+                    authExpired = true;
+                    break;
+                }
+                catch (ApiException ex) when (ex.StatusCode == 409)
+                {
+                    var version = ex.Current?.Version.ToString() ?? "?";
+                    RecordConflict(
+                        state,
+                        taskId,
+                        "version_conflict",
+                        $"任务已被其他客户端修改（云端版本 v{version}）；本地待同步操作已保留。",
+                        ex.Current);
+                    break;
+                }
+                catch (ApiException ex) when (ex.StatusCode == 410)
+                {
+                    RecordConflict(
+                        state,
+                        taskId,
+                        "remote_deleted",
+                        "任务已在其他客户端删除（410）；本地待同步内容已保留，已停止重放。",
+                        ex.Current);
+                    break;
+                }
+                catch (ApiException ex) when (ex.StatusCode == 404)
+                {
+                    RecordConflict(
+                        state,
+                        taskId,
+                        "task_not_found",
+                        "远端找不到该任务（404）；本地待同步内容已保留，已停止重放。",
+                        null);
+                    break;
+                }
+                catch (ApiException ex) when (ex.StatusCode >= 500)
+                {
+                    transientFailure = true;
+                    break;
+                }
+                catch (ApiException ex)
+                {
+                    RecordConflict(
+                        state,
+                        taskId,
+                        "rejected",
+                        $"服务端拒绝了该操作（{ex.StatusCode} {ex.ErrorCode}）；本地待同步内容已保留。",
+                        null);
+                    break;
+                }
+                catch (Exception ex) when (IsTransient(ex) && !ct.IsCancellationRequested)
+                {
+                    transientFailure = true;
+                    break;
+                }
+            }
+            if (transientFailure || authExpired)
+            {
+                break;
+            }
+        }
+
+        if (transientFailure)
+        {
+            _consecutiveTransientFailures++;
+            var index = Math.Min(_consecutiveTransientFailures - 1, BackoffSeconds.Length - 1);
+            _nextRetryUtc = DateTimeOffset.UtcNow.AddSeconds(BackoffSeconds[index]);
+        }
+        else
+        {
+            ResetBackoff();
+        }
+
+        return new FlushResult
+        {
+            Attempted = attempted,
+            Completed = completed,
+            Pending = state.Pending.Count,
+            Conflicts = state.Conflicts.Count,
+            TransientFailure = transientFailure,
+            AuthExpired = authExpired,
+            NextRetryAt = transientFailure ? _nextRetryUtc : null,
+        };
     }
 
-    public async Task DeleteAsync(TaskDto task, CancellationToken ct = default)
+    private void RecordConflict(
+        AccountState state,
+        string taskId,
+        string reason,
+        string message,
+        TaskDto? remote)
     {
-        var state = RequireState();
-        var marker = await Api.DeleteTaskAsync(task.Id, Guid.NewGuid().ToString(), task.Version, ct);
-        state.Tasks.Remove(marker.Id);
+        state.Conflicts[taskId] = new TaskConflict
+        {
+            TaskId = taskId,
+            Reason = reason,
+            Message = message,
+            Remote = remote,
+            RecordedAt = NowMs(),
+        };
         _store.Save();
     }
+
+    private void ResetBackoff()
+    {
+        _consecutiveTransientFailures = 0;
+        _nextRetryUtc = DateTimeOffset.MinValue;
+    }
+
+    private static bool IsTransient(Exception ex)
+    {
+        if (ex is HttpRequestException or IOException or SocketException or TaskCanceledException or TimeoutException)
+        {
+            return true;
+        }
+        return ex.InnerException is not null && IsTransient(ex.InnerException);
+    }
+
+    private static bool HasPendingOrConflict(AccountState state, string taskId) =>
+        state.Pending.Any(op => op.TaskId == taskId) || state.Conflicts.ContainsKey(taskId);
+
+    private static TaskDto RequireLocalTask(AccountState state, string taskId) =>
+        state.Tasks.TryGetValue(taskId, out var task)
+            ? task
+            : throw new InvalidOperationException("任务不在本地缓存中：" + taskId);
+
+    private string BuildKey(string account, string databaseId) => $"{ServerUrl}|{databaseId}|{account}";
+
+    private static long NowMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
     private AccountState RequireState() => _state ?? throw new InvalidOperationException("请先登录");
 
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
         Api.Dispose();
         _store.Dispose();
+        _gate.Dispose();
     }
 }

@@ -42,6 +42,25 @@ public sealed class ChangePage
     public string DatabaseId { get; set; } = "";
 }
 
+public sealed class PendingOperation
+{
+    public string OperationId { get; set; } = "";
+    public string TaskId { get; set; } = "";
+    public string Method { get; set; } = "";
+    public long BaseVersion { get; set; }
+    public string RequestJson { get; set; } = "";
+    public long CreatedAt { get; set; }
+}
+
+public sealed class TaskConflict
+{
+    public string TaskId { get; set; } = "";
+    public string Reason { get; set; } = "";
+    public string Message { get; set; } = "";
+    public TaskDto? Remote { get; set; }
+    public long RecordedAt { get; set; }
+}
+
 public sealed class ApiException : Exception
 {
     public int StatusCode { get; }
