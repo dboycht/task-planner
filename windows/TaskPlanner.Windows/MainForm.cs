@@ -488,6 +488,13 @@ public sealed class MainForm : Form
 
     private static string FriendlyMessage(Exception ex) => ex switch
     {
+        DataDirectoryInUseException inUse => inUse.Message,
+        ApiException { ErrorCode: "missing_database_id" } => "服务端版本过旧：未提供数据库实例标识，请升级本地同步服务。",
+        ApiException { ErrorCode: "insecure_http" } => "非本机服务器必须使用 HTTPS；已阻止通过明文 HTTP 发送账号或令牌。",
+        ApiException { ErrorCode: "insecure_redirect" } => "服务器返回的重定向会降级或使用不安全地址，已阻止请求。",
+        ApiException { ErrorCode: "redirect_not_allowed" } => "服务器重定向到其他来源，已阻止请求。",
+        ApiException { ErrorCode: "too_many_redirects" } => "服务器重定向次数过多，已停止请求。",
+        ApiException { ErrorCode: "invalid_redirect" } => "服务器返回了无效的重定向地址，已阻止请求。",
         ApiException { StatusCode: 401 } => "登录已过期或凭证无效，请重新登录。",
         ApiException { StatusCode: 409 } => "与服务端版本冲突，请刷新后重试。",
         ApiException { StatusCode: 410 } => "任务已被其他客户端删除，请刷新。",

@@ -31,6 +31,7 @@ public sealed class LoginResult
 {
     public string Token { get; set; } = "";
     public long ExpiresAt { get; set; }
+    public string DatabaseId { get; set; } = "";
 }
 
 public sealed class ChangePage
@@ -38,6 +39,7 @@ public sealed class ChangePage
     public List<TaskDto> Changes { get; set; } = new();
     public long Cursor { get; set; }
     public bool HasMore { get; set; }
+    public string DatabaseId { get; set; } = "";
 }
 
 public sealed class ApiException : Exception

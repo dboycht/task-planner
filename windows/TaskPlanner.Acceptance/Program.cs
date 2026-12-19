@@ -1,3 +1,7 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Text;
 using TaskPlanner.Sync;
 
 namespace TaskPlanner.Acceptance;
@@ -10,6 +14,8 @@ internal static class Program
         {
             var options = AcceptanceOptions.Parse(args);
             await RunAsync(options);
+            await RunFakeBackendChecksAsync(options.WorkDirectory);
+            Console.WriteLine("PASS: Windows 最小客户端验收（双会话同步、409 冲突、账号隔离、游标持久化、分页、目录锁、传输安全、databaseId 隔离与换库）");
             return 0;
         }
         catch (Exception ex)
@@ -32,11 +38,16 @@ internal static class Program
 
         await sessionA.LoginAsync(options.Account, options.Password);
         await sessionB.LoginAsync(options.Account, options.Password);
+        Assert(sessionA.DatabaseId.Length > 0 && sessionA.DatabaseId == sessionB.DatabaseId,
+            "登录响应应含相同的 databaseId");
         var firstA = await sessionA.RefreshAsync();
         var firstB = await sessionB.RefreshAsync();
+        var stateA = File.ReadAllText(Path.Combine(runDir, "client-a", "state.json"));
+        Assert(stateA.Contains(sessionA.DatabaseId) && stateA.Contains($"|{options.Account}"),
+            "本地缓存键应包含 databaseId 与账号");
         Assert(firstA.Cursor == firstB.Cursor, "A、B 初始游标应一致");
         Assert(sessionA.Tasks.Count == 0 && sessionB.Tasks.Count == 0, "全新测试库初始任务应为空");
-        Console.WriteLine($"[1/8] 两个独立会话登录并同步：cursor={firstA.Cursor}");
+        Console.WriteLine($"[1/13] 两个独立会话登录并同步：cursor={firstA.Cursor} databaseId={sessionA.DatabaseId}");
 
         var title = "Windows 验收任务 " + runId[..8];
         const string description = "由验收会话 A 创建";
@@ -48,7 +59,7 @@ internal static class Program
         await sessionB.RefreshAsync();
         var taskB = Require(sessionB, created.Id);
         Assert(taskB.Title == title && taskB.Description == description, "B 刷新后应看到 A 新建任务");
-        Console.WriteLine("[2/8] A 新建 -> B 刷新可见");
+        Console.WriteLine("[2/13] A 新建 -> B 刷新可见");
 
         var doneByB = await sessionB.CompleteAsync(taskB);
         Assert(doneByB.Version == 2 && doneByB.Status == "DONE" && doneByB.CompletedAt is not null,
@@ -67,12 +78,12 @@ internal static class Program
         }
         Assert(conflict is not null, "A 用旧版本完成应得到 409");
         Assert(conflict!.Current is { Version: 2, Status: "DONE" }, "409 应携带当前 v2 / DONE 快照");
-        Console.WriteLine("[3/8] 旧版本写入得到 409 并返回当前版本");
+        Console.WriteLine("[3/13] 旧版本写入得到 409 并返回当前版本");
 
         await sessionA.RefreshAsync();
         var doneA = Require(sessionA, created.Id);
         Assert(doneA.Status == "DONE" && doneA.CompletedAt is not null, "A 刷新后应看到完成状态");
-        Console.WriteLine("[4/8] B 完成 -> A 刷新可见");
+        Console.WriteLine("[4/13] B 完成 -> A 刷新可见");
 
         var taskBForDelete = Require(sessionB, created.Id);
         await sessionB.DeleteAsync(taskBForDelete);
@@ -82,7 +93,7 @@ internal static class Program
         Assert(!sessionA.Tasks.ContainsKey(created.Id), "A 刷新后应看不到已删除任务");
         await sessionB.RefreshAsync();
         Assert(!sessionB.Tasks.ContainsKey(created.Id), "B 再刷新仍应看不到已删除任务");
-        Console.WriteLine("[5/8] B 删除 -> A 刷新消失");
+        Console.WriteLine("[5/13] B 删除 -> A 刷新消失");
 
         using var bob = new SyncSession(options.ServerUrl, Path.Combine(runDir, "client-bob"));
         await bob.LoginAsync(options.OtherAccount, options.Password);
@@ -93,40 +104,47 @@ internal static class Program
         var alicePage = await sessionA.Api.GetChangesAsync(0);
         Assert(alicePage.Changes.Any(change => change.Id == created.Id && change.Deleted),
             "alice 的变更流应包含该任务的删除标记");
-        Console.WriteLine("[6/8] 另一账号隔离：列表与变更流均不含该任务");
+        Console.WriteLine("[6/13] 另一账号隔离：列表与变更流均不含该任务");
 
         for (var i = 0; i < 105; i++)
         {
             await sessionA.CreateAsync($"分页任务 {runId[..6]}-{i:D3}", "");
         }
         Assert(sessionA.Tasks.Count == 105, "A 本地应有 105 条分页任务");
-        Console.WriteLine("[7/8] A 连续创建 105 条任务");
+        Console.WriteLine("[7/13] A 连续创建 105 条任务");
 
-        using var pager = new SyncSession(options.ServerUrl, Path.Combine(runDir, "client-pager"));
-        await pager.LoginAsync(options.Account, options.Password);
-        var pageResult = await pager.RefreshAsync();
-        Assert(pageResult.Pages >= 2, $"应分页拉取（实际 {pageResult.Pages} 页）");
-        Assert(pageResult.Applied == 108, $"应应用 108 条变更（实际 {pageResult.Applied}）");
-        Assert(pager.Tasks.Keys.ToHashSet().SetEquals(sessionA.Tasks.Keys),
-            "分页拉取后的任务集合应与 A 一致");
-        Console.WriteLine($"[8/8] 分页拉取 {pageResult.Pages} 页 / {pageResult.Applied} 条变更，任务集合一致");
+        int pagerTaskCount;
+        long cursorAfter;
+        using (var pager = new SyncSession(options.ServerUrl, Path.Combine(runDir, "client-pager")))
+        {
+            await pager.LoginAsync(options.Account, options.Password);
+            var pageResult = await pager.RefreshAsync();
+            Assert(pageResult.Pages >= 2, $"应分页拉取（实际 {pageResult.Pages} 页）");
+            Assert(pageResult.Applied == 108, $"应应用 108 条变更（实际 {pageResult.Applied}）");
+            Assert(pager.Tasks.Keys.ToHashSet().SetEquals(sessionA.Tasks.Keys),
+                "分页拉取后的任务集合应与 A 一致");
+            Console.WriteLine($"[8/13] 分页拉取 {pageResult.Pages} 页 / {pageResult.Applied} 条变更，任务集合一致");
+            pagerTaskCount = pager.Tasks.Count;
 
-        var followUp = await pager.RefreshAsync();
-        Assert(followUp.Pages == 1 && followUp.Applied == 0, "游标推进后再次刷新应无新变更");
-        var cursorAfter = pager.Cursor;
+            var followUp = await pager.RefreshAsync();
+            Assert(followUp.Pages == 1 && followUp.Applied == 0, "游标推进后再次刷新应无新变更");
+            cursorAfter = pager.Cursor;
+        }
 
-        using var pagerRestart = new SyncSession(options.ServerUrl, Path.Combine(runDir, "client-pager"));
-        await pagerRestart.LoginAsync(options.Account, options.Password);
-        Assert(pagerRestart.Cursor == cursorAfter, "重启后应恢复已保存的游标");
-        var afterRestart = await pagerRestart.RefreshAsync();
-        Assert(afterRestart.Applied == 0 && pagerRestart.Tasks.Count == pager.Tasks.Count,
-            "重启后的增量刷新应无重复变更");
+        using (var pagerRestart = new SyncSession(options.ServerUrl, Path.Combine(runDir, "client-pager")))
+        {
+            await pagerRestart.LoginAsync(options.Account, options.Password);
+            Assert(pagerRestart.Cursor == cursorAfter, "重启后应恢复已保存的游标");
+            var afterRestart = await pagerRestart.RefreshAsync();
+            Assert(afterRestart.Applied == 0 && pagerRestart.Tasks.Count == pagerTaskCount,
+                "重启后的增量刷新应无重复变更");
+        }
 
         var sharedDirectory = Path.Combine(runDir, "client-shared");
         using var shared = new SyncSession(options.ServerUrl, sharedDirectory);
         await shared.LoginAsync(options.Account, options.Password);
         await shared.RefreshAsync();
-        Assert(shared.Tasks.Count == pager.Tasks.Count, "共享目录首次登录应拉到相同任务集合");
+        Assert(shared.Tasks.Count == pagerTaskCount, "共享目录首次登录应拉到相同任务集合");
         var aliceCursorInShared = shared.Cursor;
 
         shared.Logout();
@@ -136,11 +154,172 @@ internal static class Program
 
         shared.Logout();
         await shared.LoginAsync(options.Account, options.Password);
-        Assert(shared.Tasks.Count == pager.Tasks.Count, "切回账号应恢复该账号的任务缓存");
+        Assert(shared.Tasks.Count == pagerTaskCount, "切回账号应恢复该账号的任务缓存");
         Assert(shared.Cursor == aliceCursorInShared, "切回账号应恢复该账号的游标");
 
-        Console.WriteLine("PASS: Windows 最小客户端验收（双会话同步、409 冲突、账号隔离、游标持久化与分页）");
+        var lockDirectory = Path.Combine(runDir, "client-lock");
+        var lockHolder = new SyncSession(options.ServerUrl, lockDirectory);
+        try
+        {
+            ExpectThrows<DataDirectoryInUseException>(
+                () => new SyncSession(options.ServerUrl, lockDirectory),
+                "同数据目录的第二个会话应被拒绝");
+        }
+        finally
+        {
+            lockHolder.Dispose();
+        }
+        using (var reopened = new SyncSession(options.ServerUrl, lockDirectory))
+        {
+            Assert(!reopened.IsLoggedIn, "释放锁后的新会话应为未登录状态");
+        }
+        Console.WriteLine("[9/13] 数据目录独占锁：第二个会话被拒绝，释放后可重开");
     }
+
+    private static async Task RunFakeBackendChecksAsync(string workDirectory)
+    {
+        Directory.CreateDirectory(workDirectory);
+        var root = Path.Combine(workDirectory, "fake-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(root);
+
+        ExpectThrows<ArgumentException>(() => new ApiClient("http://example.com"), "非回环 HTTP 应被拒绝");
+        ExpectThrows<ArgumentException>(() => new ApiClient("http://192.0.2.10:8765"), "非回环 IP HTTP 应被拒绝");
+        using (var loop = new ApiClient("http://127.0.0.1:8765"))
+        using (var localhost = new ApiClient("http://localhost:8765"))
+        using (var ipv6 = new ApiClient("http://[::1]:8765"))
+        using (var https = new ApiClient("https://example.com"))
+        {
+        }
+
+        var validate = typeof(ApiClient).GetMethod("ValidateRedirect", BindingFlags.Static | BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("缺少 ValidateRedirect 测试入口");
+        void ExpectRedirect(Uri from, Uri to, string? expectedCode)
+        {
+            try
+            {
+                validate.Invoke(null, new object[] { from, to });
+            }
+            catch (TargetInvocationException ex) when (ex.InnerException is ApiException api)
+            {
+                if (expectedCode is not null && api.ErrorCode == expectedCode)
+                {
+                    return;
+                }
+                throw new InvalidOperationException(
+                    "重定向策略失败：预期 " + (expectedCode ?? "允许") + "，实际 " + api.ErrorCode);
+            }
+            catch (TargetInvocationException ex)
+            {
+                throw new InvalidOperationException("重定向策略抛出非预期异常", ex.InnerException);
+            }
+            if (expectedCode is not null)
+            {
+                throw new InvalidOperationException("重定向应被拒绝：" + expectedCode);
+            }
+        }
+
+        ExpectRedirect(new Uri("https://example.com/v1/login"), new Uri("http://example.com/v1/login"), "insecure_redirect");
+        ExpectRedirect(new Uri("https://example.com/v1/login"), new Uri("https://other.example/v1/login"), "redirect_not_allowed");
+        ExpectRedirect(new Uri("http://127.0.0.1:8765/v1/login"), new Uri("http://127.0.0.1:9999/v1/login"), "redirect_not_allowed");
+        ExpectRedirect(new Uri("http://127.0.0.1:8765/v1/login"), new Uri("http://example.com/v1/login"), "insecure_redirect");
+        ExpectRedirect(new Uri("https://example.com/v1/login"), new Uri("https://example.com/v2/login"), null);
+        ExpectRedirect(new Uri("http://127.0.0.1:8765/v1/login"), new Uri("https://127.0.0.1:8765/v1/login"), null);
+
+        await using (var redirectServer = new FakeServer(FakeResponse.Redirect("http://example.com/v1/login")))
+        {
+            using var client = new ApiClient($"http://127.0.0.1:{redirectServer.Port}");
+            await ExpectApiErrorAsync(() => client.LoginAsync("alice", "secret"), "insecure_redirect");
+            Assert(redirectServer.RequestCount == 1, "不得跟随不安全的重定向");
+            Assert(client.Token is null, "被拒绝的重定向不应写入 token");
+        }
+
+        await using (var sameOrigin = new FakeServer(
+            FakeResponse.Redirect("/v1/login2"),
+            FakeResponse.Json(200, "{\"token\":\"tok\",\"expiresAt\":9999999999,\"databaseId\":\"db-x\"}")))
+        {
+            using var client = new ApiClient($"http://127.0.0.1:{sameOrigin.Port}");
+            var login = await client.LoginAsync("alice", "secret");
+            Assert(login.Token == "tok" && login.DatabaseId == "db-x", "同源安全重定向应被跟随");
+            Assert(sameOrigin.RequestLines.Count == 2 && sameOrigin.RequestLines[1].Contains("/v1/login2"),
+                "应重新请求重定向目标");
+        }
+        Console.WriteLine("[10/13] 传输安全：回环 HTTP 可用、非回环 HTTP 拒绝、重定向降级/跨源拒绝、同源重定向可跟随");
+
+        await using (var oldLogin = new FakeServer(
+            FakeResponse.Json(200, "{\"token\":\"tok\",\"expiresAt\":9999999999}")))
+        {
+            using var session = new SyncSession(
+                $"http://127.0.0.1:{oldLogin.Port}", Path.Combine(root, "old-login"));
+            await ExpectApiErrorAsync(() => session.LoginAsync("alice", "secret"), "missing_database_id");
+            Assert(!session.IsLoggedIn && session.Api.Token is null, "缺少 databaseId 时不应进入登录态");
+        }
+        await using (var oldChanges = new FakeServer(
+            FakeResponse.Json(200, "{\"token\":\"tok\",\"expiresAt\":9999999999,\"databaseId\":\"db-1\"}"),
+            FakeResponse.Json(200, "{\"changes\":[],\"cursor\":0,\"hasMore\":false}")))
+        {
+            using var session = new SyncSession(
+                $"http://127.0.0.1:{oldChanges.Port}", Path.Combine(root, "old-changes"));
+            await session.LoginAsync("alice", "secret");
+            await ExpectApiErrorAsync(() => session.RefreshAsync(), "missing_database_id");
+        }
+        Console.WriteLine("[11/13] 旧后端缺少 databaseId：登录与刷新均明确报错");
+
+        var oldTask = TaskJson("old-task", "Old DB task");
+        var newTask = TaskJson("new-task", "New DB task");
+        await using (var isolated = new FakeServer(
+            FakeResponse.Json(200, "{\"token\":\"tok1\",\"expiresAt\":9999999999,\"databaseId\":\"db-one\"}"),
+            FakeResponse.Json(200, "{\"changes\":[" + oldTask + "],\"cursor\":3,\"hasMore\":false,\"databaseId\":\"db-one\"}"),
+            FakeResponse.Json(200, "{\"token\":\"tok2\",\"expiresAt\":9999999999,\"databaseId\":\"db-two\"}"),
+            FakeResponse.Json(200, "{\"changes\":[" + newTask + "],\"cursor\":1,\"hasMore\":false,\"databaseId\":\"db-two\"}")))
+        {
+            var dataDir = Path.Combine(root, "client-isolated");
+            using (var first = new SyncSession($"http://127.0.0.1:{isolated.Port}", dataDir))
+            {
+                await first.LoginAsync("alice", "secret");
+                await first.RefreshAsync();
+                Assert(first.DatabaseId == "db-one" && first.Cursor == 3, "第一实例应使用 db-one 游标");
+                Assert(first.Tasks.ContainsKey("old-task") && !first.Tasks.ContainsKey("new-task"),
+                    "第一实例任务视图应来自 db-one");
+            }
+            using (var second = new SyncSession($"http://127.0.0.1:{isolated.Port}", dataDir))
+            {
+                await second.LoginAsync("alice", "secret");
+                await second.RefreshAsync();
+                Assert(second.DatabaseId == "db-two" && second.Cursor == 1, "第二实例应使用 db-two 游标");
+                Assert(second.Tasks.ContainsKey("new-task") && !second.Tasks.ContainsKey("old-task"),
+                    "新 databaseId 不应沿用旧缓存");
+            }
+            Assert(isolated.RequestLines.Count == 4 && isolated.RequestLines[3].Contains("after=0"),
+                "换库后首次刷新应从 after=0 拉取");
+        }
+        Console.WriteLine("[12/13] 缓存与游标按 databaseId 隔离：同址/同账号换库不沿用旧视图");
+
+        await using (var changed = new FakeServer(
+            FakeResponse.Json(200, "{\"token\":\"tok\",\"expiresAt\":9999999999,\"databaseId\":\"db-one\"}"),
+            FakeResponse.Json(200, "{\"changes\":[" + oldTask + "],\"cursor\":5,\"hasMore\":false,\"databaseId\":\"db-one\"}"),
+            FakeResponse.Json(200, "{\"changes\":[" + newTask + "],\"cursor\":9,\"hasMore\":false,\"databaseId\":\"db-two\"}"),
+            FakeResponse.Json(200, "{\"changes\":[" + newTask + "],\"cursor\":1,\"hasMore\":false,\"databaseId\":\"db-two\"}")))
+        {
+            using var session = new SyncSession(
+                $"http://127.0.0.1:{changed.Port}", Path.Combine(root, "client-changed"));
+            await session.LoginAsync("alice", "secret");
+            await session.RefreshAsync();
+            Assert(session.DatabaseId == "db-one" && session.Tasks.ContainsKey("old-task") && session.Cursor == 5,
+                "首次刷新应加载 db-one 视图");
+            var second = await session.RefreshAsync();
+            Assert(session.DatabaseId == "db-two" && session.Cursor == 1, "实例变化后应切到 db-two 并重置游标");
+            Assert(session.Tasks.ContainsKey("new-task") && !session.Tasks.ContainsKey("old-task"),
+                "实例变化后应清掉旧任务");
+            Assert(second.Applied == 1 && changed.RequestLines.Count == 4
+                && changed.RequestLines[3].Contains("after=0"), "实例变化后应从 0 重拉");
+        }
+        Console.WriteLine("[13/13] 会话中数据库实例变化：丢弃旧页、清空旧视图并从 0 重拉");
+    }
+
+    private static string TaskJson(string id, string title) =>
+        "{\"id\":\"" + id + "\",\"title\":\"" + title
+        + "\",\"description\":\"\",\"status\":\"TODO\",\"priority\":50,\"tags\":[],\"reminderPolicy\":[],"
+        + "\"version\":1,\"updatedAt\":1,\"createdAt\":1,\"deleted\":false}";
 
     private static TaskDto Require(SyncSession session, string id)
     {
@@ -149,11 +328,231 @@ internal static class Program
             : throw new InvalidOperationException($"本地状态缺少任务 {id}");
     }
 
+    private static void ExpectThrows<T>(Action action, string what) where T : Exception
+    {
+        try
+        {
+            action();
+        }
+        catch (T)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException(what + "：预期 " + typeof(T).Name + "，实际 " + ex.GetType().Name);
+        }
+        throw new InvalidOperationException(what + "：预期抛出 " + typeof(T).Name);
+    }
+
+    private static async Task<ApiException> ExpectApiErrorAsync(Func<Task> action, string expectedCode)
+    {
+        try
+        {
+            await action();
+        }
+        catch (ApiException ex) when (ex.ErrorCode == expectedCode)
+        {
+            return ex;
+        }
+        catch (ApiException ex)
+        {
+            throw new InvalidOperationException($"预期错误码 {expectedCode}，实际 {ex.ErrorCode}：{ex.Message}");
+        }
+        throw new InvalidOperationException($"预期 ApiException({expectedCode})，但调用成功");
+    }
+
     private static void Assert(bool condition, string message)
     {
         if (!condition)
         {
             throw new InvalidOperationException("断言失败：" + message);
+        }
+    }
+
+    private sealed record FakeResponse(int Status, string Reason, string Body, string? Location = null)
+    {
+        public static FakeResponse Json(int status, string body) => new(status, "OK", body);
+
+        public static FakeResponse Redirect(string location) => new(302, "Found", "", location);
+
+        public byte[] ToBytes()
+        {
+            var bodyBytes = Encoding.UTF8.GetBytes(Body);
+            var builder = new StringBuilder();
+            builder.Append($"HTTP/1.1 {Status} {Reason}\r\n");
+            builder.Append("Content-Type: application/json\r\n");
+            builder.Append($"Content-Length: {bodyBytes.Length}\r\n");
+            if (Location is not null)
+            {
+                builder.Append($"Location: {Location}\r\n");
+            }
+            builder.Append("Connection: close\r\n\r\n");
+            var headers = Encoding.ASCII.GetBytes(builder.ToString());
+            var result = new byte[headers.Length + bodyBytes.Length];
+            Buffer.BlockCopy(headers, 0, result, 0, headers.Length);
+            Buffer.BlockCopy(bodyBytes, 0, result, headers.Length, bodyBytes.Length);
+            return result;
+        }
+    }
+
+    private sealed class FakeServer : IAsyncDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource _cts = new();
+        private readonly Queue<FakeResponse> _responses = new();
+        private readonly List<string> _requestLines = new();
+        private readonly object _gate = new();
+        private readonly Task _loop;
+
+        public FakeServer(params FakeResponse[] responses)
+        {
+            foreach (var response in responses)
+            {
+                _responses.Enqueue(response);
+            }
+            _listener.Start();
+            _loop = Task.Run(AcceptLoopAsync);
+        }
+
+        public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+        public int RequestCount
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _requestLines.Count;
+                }
+            }
+        }
+
+        public IReadOnlyList<string> RequestLines
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _requestLines.ToArray();
+                }
+            }
+        }
+
+        private async Task AcceptLoopAsync()
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await _listener.AcceptTcpClientAsync(_cts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (SocketException)
+                {
+                    break;
+                }
+                using (client)
+                {
+                    try
+                    {
+                        using var stream = client.GetStream();
+                        var requestLine = await ReadRequestAsync(stream, _cts.Token);
+                        FakeResponse? response = null;
+                        lock (_gate)
+                        {
+                            _requestLines.Add(requestLine);
+                            if (_responses.Count > 0)
+                            {
+                                response = _responses.Dequeue();
+                            }
+                        }
+                        response ??= new FakeResponse(500, "Internal Server Error", "{\"error\":\"unexpected_request\"}");
+                        await stream.WriteAsync(response.ToBytes(), _cts.Token);
+                        await stream.FlushAsync(_cts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    catch (IOException)
+                    {
+                    }
+                }
+            }
+        }
+
+        private static async Task<string> ReadRequestAsync(NetworkStream stream, CancellationToken ct)
+        {
+            var buffer = new List<byte>();
+            var chunk = new byte[4096];
+            var headerEnd = -1;
+            while (headerEnd < 0)
+            {
+                var read = await stream.ReadAsync(chunk.AsMemory(0, chunk.Length), ct);
+                if (read == 0)
+                {
+                    throw new IOException("request ended before headers");
+                }
+                for (var i = 0; i < read; i++)
+                {
+                    buffer.Add(chunk[i]);
+                }
+                var searchFrom = Math.Max(0, buffer.Count - read - 3);
+                for (var i = searchFrom; i + 3 < buffer.Count; i++)
+                {
+                    if (buffer[i] == (byte)'\r' && buffer[i + 1] == (byte)'\n'
+                        && buffer[i + 2] == (byte)'\r' && buffer[i + 3] == (byte)'\n')
+                    {
+                        headerEnd = i + 4;
+                        break;
+                    }
+                }
+            }
+
+            var headerText = Encoding.ASCII.GetString(buffer.ToArray(), 0, headerEnd);
+            var lines = headerText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+            var requestLine = lines.Length > 0 ? lines[0] : "";
+            var contentLength = 0;
+            foreach (var line in lines.Skip(1))
+            {
+                if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                {
+                    int.TryParse(line.AsSpan("Content-Length:".Length).Trim(), out contentLength);
+                }
+            }
+            var bodyRead = Math.Max(0, buffer.Count - headerEnd);
+            while (bodyRead < contentLength)
+            {
+                var read = await stream.ReadAsync(chunk.AsMemory(0, chunk.Length), ct);
+                if (read == 0)
+                {
+                    break;
+                }
+                bodyRead += read;
+            }
+            return requestLine;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _cts.Cancel();
+            _listener.Stop();
+            try
+            {
+                await _loop;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (SocketException)
+            {
+            }
+            _cts.Dispose();
         }
     }
 }

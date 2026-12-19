@@ -16,6 +16,7 @@ public sealed class SyncSession : IDisposable
     public ApiClient Api { get; }
     public string ServerUrl { get; }
     public string Account { get; private set; } = "";
+    public string DatabaseId { get; private set; } = "";
 
     public SyncSession(string serverUrl, string dataDirectory)
     {
@@ -46,9 +47,15 @@ public sealed class SyncSession : IDisposable
             throw new ArgumentException("账号不能为空", nameof(account));
         if (string.IsNullOrEmpty(password))
             throw new ArgumentException("密码不能为空", nameof(password));
-        await Api.LoginAsync(trimmed, password, ct);
+        var login = await Api.LoginAsync(trimmed, password, ct);
+        if (string.IsNullOrWhiteSpace(login.DatabaseId))
+        {
+            Api.Token = null;
+            throw new ApiException(0, "missing_database_id");
+        }
         Account = trimmed;
-        _accountKey = $"{ServerUrl}|{trimmed}";
+        DatabaseId = login.DatabaseId;
+        _accountKey = $"{ServerUrl}|{DatabaseId}|{trimmed}";
         _state = _store.GetAccount(_accountKey);
     }
 
@@ -56,6 +63,7 @@ public sealed class SyncSession : IDisposable
     {
         Api.Token = null;
         Account = "";
+        DatabaseId = "";
         _state = null;
         _accountKey = "";
     }
@@ -68,6 +76,20 @@ public sealed class SyncSession : IDisposable
         while (true)
         {
             var page = await Api.GetChangesAsync(state.Cursor, ct);
+            if (string.IsNullOrWhiteSpace(page.DatabaseId))
+            {
+                throw new ApiException(0, "missing_database_id");
+            }
+            if (!string.Equals(page.DatabaseId, DatabaseId, StringComparison.Ordinal))
+            {
+                // The server's SQLite database was rebuilt/replaced under the same address.
+                // Drop the old view and cursor and restart under the new instance's namespace.
+                DatabaseId = page.DatabaseId;
+                _accountKey = $"{ServerUrl}|{DatabaseId}|{Account}";
+                _state = _store.GetAccount(_accountKey);
+                state = _state;
+                continue;
+            }
             pages++;
             foreach (var change in page.Changes)
             {
@@ -138,5 +160,9 @@ public sealed class SyncSession : IDisposable
 
     private AccountState RequireState() => _state ?? throw new InvalidOperationException("请先登录");
 
-    public void Dispose() => Api.Dispose();
+    public void Dispose()
+    {
+        Api.Dispose();
+        _store.Dispose();
+    }
 }

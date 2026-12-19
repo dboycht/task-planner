@@ -14,7 +14,18 @@ public sealed class LocalState
     public Dictionary<string, AccountState> Accounts { get; set; } = new();
 }
 
-public sealed class LocalStateStore
+public sealed class DataDirectoryInUseException : Exception
+{
+    public string DataDirectory { get; }
+
+    public DataDirectoryInUseException(string dataDirectory, Exception innerException)
+        : base($"数据目录正被另一个 Task Planner 窗口占用：{dataDirectory}。请关闭其他窗口，或用 --data-dir 指定独立目录。", innerException)
+    {
+        DataDirectory = dataDirectory;
+    }
+}
+
+public sealed class LocalStateStore : IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -23,6 +34,8 @@ public sealed class LocalStateStore
     private static readonly UTF8Encoding Utf8NoBom = new(false);
 
     private readonly string _path;
+    private readonly FileStream _lockStream;
+    private bool _disposed;
 
     public LocalState State { get; private set; }
 
@@ -31,6 +44,20 @@ public sealed class LocalStateStore
         if (string.IsNullOrWhiteSpace(dataDirectory))
             throw new ArgumentException("数据目录不能为空", nameof(dataDirectory));
         Directory.CreateDirectory(dataDirectory);
+        try
+        {
+            _lockStream = new FileStream(
+                Path.Combine(dataDirectory, "state.lock"),
+                FileMode.OpenOrCreate,
+                FileAccess.ReadWrite,
+                FileShare.None,
+                bufferSize: 1,
+                FileOptions.None);
+        }
+        catch (IOException ex)
+        {
+            throw new DataDirectoryInUseException(dataDirectory, ex);
+        }
         _path = Path.Combine(dataDirectory, "state.json");
         State = Load();
     }
@@ -47,9 +74,20 @@ public sealed class LocalStateStore
 
     public void Save()
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         var tempPath = _path + ".tmp";
         File.WriteAllText(tempPath, JsonSerializer.Serialize(State, JsonOptions), Utf8NoBom);
         File.Move(tempPath, _path, overwrite: true);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        _lockStream.Dispose();
     }
 
     private LocalState Load()

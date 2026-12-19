@@ -1,11 +1,12 @@
+using System.Net;
 using System.Net.Http.Headers;
-using System.Text;
 using System.Text.Json;
 
 namespace TaskPlanner.Sync;
 
 public sealed class ApiClient : IDisposable
 {
+    private const int MaxRedirects = 5;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly HttpClient _http;
 
@@ -21,7 +22,12 @@ public sealed class ApiClient : IDisposable
         {
             throw new ArgumentException("服务器地址必须是 http:// 或 https:// 开头的绝对地址", nameof(serverUrl));
         }
-        _http = new HttpClient { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(15) };
+        if (!IsAllowedServerUri(uri))
+        {
+            throw new ArgumentException("非本机服务器必须使用 HTTPS（仅本机回环地址允许 http://）", nameof(serverUrl));
+        }
+        var handler = new HttpClientHandler { AllowAutoRedirect = false };
+        _http = new HttpClient(handler) { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(15) };
     }
 
     public async Task<LoginResult> LoginAsync(string account, string password, CancellationToken ct = default)
@@ -31,8 +37,7 @@ public sealed class ApiClient : IDisposable
             ["account"] = account,
             ["password"] = password,
         };
-        using var request = BuildRequest(HttpMethod.Post, "v1/login", body, withAuth: false);
-        using var response = await _http.SendAsync(request, ct);
+        using var response = await SendAsync(HttpMethod.Post, "v1/login", body, withAuth: false, ct: ct);
         var result = await ReadAsync<LoginResult>(response, ct);
         Token = result.Token;
         return result;
@@ -40,15 +45,13 @@ public sealed class ApiClient : IDisposable
 
     public async Task<ChangePage> GetChangesAsync(long after, CancellationToken ct = default)
     {
-        using var request = BuildRequest(HttpMethod.Get, $"v1/changes?after={after}", null);
-        using var response = await _http.SendAsync(request, ct);
+        using var response = await SendAsync(HttpMethod.Get, $"v1/changes?after={after}", null, ct: ct);
         return await ReadAsync<ChangePage>(response, ct);
     }
 
     public async Task<TaskDto> GetTaskAsync(string id, CancellationToken ct = default)
     {
-        using var request = BuildRequest(HttpMethod.Get, $"v1/tasks/{Uri.EscapeDataString(id)}", null);
-        using var response = await _http.SendAsync(request, ct);
+        using var response = await SendAsync(HttpMethod.Get, $"v1/tasks/{Uri.EscapeDataString(id)}", null, ct: ct);
         return await ReadAsync<TaskDto>(response, ct);
     }
 
@@ -65,8 +68,7 @@ public sealed class ApiClient : IDisposable
             ["baseVersion"] = baseVersion,
             ["patch"] = patch,
         };
-        using var request = BuildRequest(HttpMethod.Put, $"v1/tasks/{Uri.EscapeDataString(id)}", body);
-        using var response = await _http.SendAsync(request, ct);
+        using var response = await SendAsync(HttpMethod.Put, $"v1/tasks/{Uri.EscapeDataString(id)}", body, ct: ct);
         return await ReadAsync<TaskDto>(response, ct);
     }
 
@@ -81,26 +83,129 @@ public sealed class ApiClient : IDisposable
             ["operationId"] = operationId,
             ["baseVersion"] = baseVersion,
         };
-        using var request = BuildRequest(HttpMethod.Delete, $"v1/tasks/{Uri.EscapeDataString(id)}", body);
-        using var response = await _http.SendAsync(request, ct);
+        using var response = await SendAsync(HttpMethod.Delete, $"v1/tasks/{Uri.EscapeDataString(id)}", body, ct: ct);
         return await ReadAsync<TaskDto>(response, ct);
     }
 
-    private HttpRequestMessage BuildRequest(HttpMethod method, string path, object? body, bool withAuth = true)
+    private async Task<HttpResponseMessage> SendAsync(
+        HttpMethod method,
+        string path,
+        object? body,
+        bool withAuth = true,
+        CancellationToken ct = default)
     {
-        var request = new HttpRequestMessage(method, path);
-        if (body is not null)
+        var payload = body is null ? null : JsonSerializer.SerializeToUtf8Bytes(body, JsonOptions);
+        var currentMethod = method;
+        var currentUri = new Uri(_http.BaseAddress!, path);
+        for (var redirects = 0; ; redirects++)
         {
-            request.Content = new StringContent(
-                JsonSerializer.Serialize(body, JsonOptions),
-                Encoding.UTF8,
-                "application/json");
+            if (!IsAllowedServerUri(currentUri))
+            {
+                throw new ApiException(0, "insecure_http");
+            }
+            using var request = new HttpRequestMessage(currentMethod, currentUri);
+            if (payload is not null)
+            {
+                var content = new ByteArrayContent(payload);
+                content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+                request.Content = content;
+            }
+            if (withAuth && !string.IsNullOrEmpty(Token))
+            {
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Token);
+            }
+
+            var response = await _http.SendAsync(request, HttpCompletionOption.ResponseContentRead, ct);
+            if (!IsRedirect(response.StatusCode))
+            {
+                return response;
+            }
+
+            var status = response.StatusCode;
+            var location = response.Headers.Location;
+            if (location is null)
+            {
+                return response;
+            }
+            if (redirects >= MaxRedirects)
+            {
+                response.Dispose();
+                throw new ApiException(0, "too_many_redirects");
+            }
+
+            Uri target;
+            try
+            {
+                target = location.IsAbsoluteUri ? location : new Uri(currentUri, location);
+            }
+            catch (UriFormatException)
+            {
+                response.Dispose();
+                throw new ApiException(0, "invalid_redirect");
+            }
+            try
+            {
+                ValidateRedirect(currentUri, target);
+            }
+            catch
+            {
+                response.Dispose();
+                throw;
+            }
+            response.Dispose();
+
+            if (status == HttpStatusCode.SeeOther
+                || ((status == HttpStatusCode.MovedPermanently || status == HttpStatusCode.Found)
+                    && currentMethod == HttpMethod.Post))
+            {
+                currentMethod = HttpMethod.Get;
+                payload = null;
+            }
+            currentUri = target;
         }
-        if (withAuth && !string.IsNullOrEmpty(Token))
+    }
+
+    private static bool IsRedirect(HttpStatusCode status) => status is
+        HttpStatusCode.MovedPermanently or HttpStatusCode.Found or HttpStatusCode.SeeOther
+        or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect;
+
+    private static bool IsAllowedServerUri(Uri uri)
+    {
+        if (uri.Scheme == Uri.UriSchemeHttps)
         {
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Token);
+            return true;
         }
-        return request;
+        return uri.Scheme == Uri.UriSchemeHttp && IsLoopbackHost(uri.Host);
+    }
+
+    private static bool IsLoopbackHost(string host)
+    {
+        if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        return IPAddress.TryParse(host, out var address) && IPAddress.IsLoopback(address);
+    }
+
+    private static void ValidateRedirect(Uri current, Uri target)
+    {
+        if (target.Scheme != Uri.UriSchemeHttp && target.Scheme != Uri.UriSchemeHttps)
+        {
+            throw new ApiException(0, "redirect_not_allowed");
+        }
+        if (!IsAllowedServerUri(target))
+        {
+            throw new ApiException(0, "insecure_redirect");
+        }
+        if (current.Scheme == Uri.UriSchemeHttps && target.Scheme == Uri.UriSchemeHttp)
+        {
+            throw new ApiException(0, "insecure_redirect");
+        }
+        if (!string.Equals(current.Host, target.Host, StringComparison.OrdinalIgnoreCase)
+            || current.Port != target.Port)
+        {
+            throw new ApiException(0, "redirect_not_allowed");
+        }
     }
 
     private static async Task<T> ReadAsync<T>(HttpResponseMessage response, CancellationToken ct)
