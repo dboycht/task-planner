@@ -7,6 +7,7 @@ import com.dboycht.taskplanner.calendar.CalendarSyncManager
 import com.dboycht.taskplanner.data.AppDatabase
 import com.dboycht.taskplanner.data.PresetRepository
 import com.dboycht.taskplanner.data.TaskRepository
+import com.dboycht.taskplanner.data.TaskSync
 import com.dboycht.taskplanner.model.Task
 import com.dboycht.taskplanner.reminder.NotificationHelper
 import com.dboycht.taskplanner.reminder.ReminderScheduler
@@ -23,11 +24,13 @@ class TaskPlannerApp : Application(), CalendarSyncBridge {
 
     val database: AppDatabase by lazy {
         Room.databaseBuilder(this, AppDatabase::class.java, "task-planner.db")
-            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4)
+            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3,
+                AppDatabase.MIGRATION_3_4, AppDatabase.MIGRATION_4_5)
             .build()
     }
 
-    val repository: TaskRepository by lazy { TaskRepository(database.taskDao()) }
+    val repository: TaskRepository by lazy { TaskRepository(database) }
+    val taskSync: TaskSync by lazy { TaskSync(database, repository, ::maintenanceSync) }
 
     val presetRepository: PresetRepository by lazy {
         PresetRepository(database.reminderPresetDao(), appScope)
@@ -68,7 +71,7 @@ class TaskPlannerApp : Application(), CalendarSyncBridge {
     suspend fun maintenanceSyncNow(removed: List<Task> = emptyList()) {
         // 单飞：已在跑的同步会覆盖本次意图（它结束时读的是最新库态），避免并发双写
         // ——实测并发的 ensureDedicatedCalendar 会在日历存储里建出两个「Task Planner」。
-        if (!maintenanceMutex.tryLock()) return
+        if (removed.isNotEmpty()) maintenanceMutex.lock() else if (!maintenanceMutex.tryLock()) return
         try {
             withContext(Dispatchers.IO) {
                 repository.ensureRecurrence()

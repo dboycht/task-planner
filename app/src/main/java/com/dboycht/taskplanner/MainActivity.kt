@@ -6,8 +6,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.mutableStateOf
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.dboycht.taskplanner.ui.TaskPlannerRoot
 import com.dboycht.taskplanner.ui.theme.TaskPlannerTheme
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -19,6 +24,16 @@ class MainActivity : ComponentActivity() {
         // 进程重建时由 rememberSaveable 恢复页面栈，不再按旧 Intent 强行跳转。
         if (savedInstanceState == null) consumeIntent(intent)
         enableEdgeToEdge()
+        lifecycleScope.launch {
+            val sync = (application as TaskPlannerApp).taskSync
+            sync.initialize()
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (true) {
+                    if (sync.status.value.connected && !sync.status.value.busy) sync.refresh()
+                    delay(5_000)
+                }
+            }
+        }
         setContent {
             TaskPlannerTheme {
                 TaskPlannerRoot(

@@ -6,15 +6,29 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [TaskEntity::class, ReminderPresetEntity::class],
-    version = 4,
+    entities = [TaskEntity::class, ReminderPresetEntity::class, SyncAccount::class, SyncOperation::class],
+    version = 5,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun taskDao(): TaskDao
     abstract fun reminderPresetDao(): ReminderPresetDao
+    abstract fun syncDao(): SyncDao
 
     companion object {
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE tasks ADD COLUMN syncScope TEXT")
+                db.execSQL("ALTER TABLE tasks ADD COLUMN cloudId TEXT")
+                db.execSQL("ALTER TABLE tasks ADD COLUMN cloudVersion INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE tasks ADD COLUMN timeZone TEXT")
+                db.execSQL("CREATE UNIQUE INDEX index_tasks_syncScope_cloudId ON tasks(syncScope, cloudId)")
+                db.execSQL("CREATE TABLE sync_accounts (scope TEXT NOT NULL PRIMARY KEY, server TEXT NOT NULL, name TEXT NOT NULL, databaseId TEXT NOT NULL, cursor INTEGER NOT NULL, active INTEGER NOT NULL)")
+                db.execSQL("CREATE TABLE sync_outbox (sequence INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, scope TEXT NOT NULL, cloudId TEXT NOT NULL, baseVersion INTEGER NOT NULL, request TEXT NOT NULL, deleting INTEGER NOT NULL, conflict TEXT)")
+                db.execSQL("CREATE INDEX index_sync_outbox_scope_cloudId_sequence ON sync_outbox(scope, cloudId, sequence)")
+            }
+        }
+
         /** v1→v2：新增 reminder_presets 表（提醒预设）。 */
         val MIGRATION_1_2: Migration = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {

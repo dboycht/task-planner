@@ -1,6 +1,8 @@
 package com.dboycht.taskplanner.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.dboycht.taskplanner.model.RecurrenceRule
 import com.dboycht.taskplanner.model.ReminderPolicy
@@ -8,7 +10,7 @@ import com.dboycht.taskplanner.model.Task
 import com.dboycht.taskplanner.model.TaskStatus
 import com.dboycht.taskplanner.model.clampPriority
 
-@Entity(tableName = "tasks")
+@Entity(tableName = "tasks", indices = [Index(value = ["syncScope", "cloudId"], unique = true)])
 data class TaskEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val title: String,
@@ -27,6 +29,10 @@ data class TaskEntity(
     val createdAt: Long,
     val updatedAt: Long,
     val completedAt: Long?,
+    val syncScope: String? = null,
+    val cloudId: String? = null,
+    @ColumnInfo(defaultValue = "0") val cloudVersion: Long = 0,
+    val timeZone: String? = null,
 )
 
 /** 越界 priority / status 一律宽容回退默认值，避免坏行崩溃。 */

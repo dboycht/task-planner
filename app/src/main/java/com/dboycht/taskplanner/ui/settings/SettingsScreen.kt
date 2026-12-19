@@ -95,6 +95,8 @@ fun SettingsScreen(onBack: () -> Unit) {
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            TaskSyncSettings()
+            HorizontalDivider()
             SectionLabel("日历同步")
             Row(
                 modifier = Modifier.fillMaxWidth(),

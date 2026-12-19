@@ -48,6 +48,7 @@ class TaskEditViewModel(application: Application) : AndroidViewModel(application
         /** 编辑已有任务时保留其系列标识（重复实例间不换组）；新建为 null。 */
         val recurGroup: String? = null,
         val completedAt: Long? = null,
+        val updatedAt: Long? = null,
         /** false = 尚未从库加载完（新建任务立即置 true）。防止加载期间误存。 */
         val loaded: Boolean = false,
     )
@@ -57,9 +58,10 @@ class TaskEditViewModel(application: Application) : AndroidViewModel(application
 
     /** 已加载的「进入编号」（visitId，见 NavStack.kt 的 Screen）；null = 还没加载过。 */
     private var loadedVisit: Long? = null
+    private var saveError by mutableStateOf<String?>(null)
 
     val error: String?
-        get() = TaskValidator.validate(draft.title, draft.startTime, draft.dueTime, draft.recurRule)
+        get() = saveError ?: TaskValidator.validate(draft.title, draft.startTime, draft.dueTime, draft.recurRule)
 
     /**
      * 加载指定任务；[taskId] 为 null 表示新建。
@@ -71,6 +73,7 @@ class TaskEditViewModel(application: Application) : AndroidViewModel(application
     fun load(taskId: Long?, visitId: Long) {
         if (loadedVisit == visitId) return
         loadedVisit = visitId
+        saveError = null
         // 先回到干净草稿：load 期间 loaded=false，保存按钮不可点。
         draft = Draft(loaded = taskId == null)
         if (taskId == null) return
@@ -94,6 +97,7 @@ class TaskEditViewModel(application: Application) : AndroidViewModel(application
                 recurRule = task.recurRule,
                 recurGroup = task.recurGroup,
                 completedAt = task.completedAt,
+                updatedAt = task.updatedAt,
                 loaded = true,
             )
         }
@@ -124,7 +128,7 @@ class TaskEditViewModel(application: Application) : AndroidViewModel(application
                 d.id != 0L && d.completedAt != null -> d.completedAt // 保留原完成时间
                 else -> now
             }
-            repository.save(
+            val id = repository.save(
                 Task(
                     id = d.id,
                     title = d.title.trim(),
@@ -138,8 +142,13 @@ class TaskEditViewModel(application: Application) : AndroidViewModel(application
                     recurRule = d.recurRule,
                     recurGroup = d.recurGroup,
                     completedAt = completedAt,
-                )
+                ),
+                expectedUpdatedAt = d.updatedAt,
             )
+            if (id == 0L) {
+                saveError = "此任务已在其他位置变更。草稿仍保留，请核对后重新打开任务。"
+                return@launch
+            }
             // 时间/策略/状态任一变化都会改变触发时刻；重复任务可能补出下一次；
             // 日历事件随之增/改 → 走全量维护（幂等）。
             app.maintenanceSync()
