@@ -609,21 +609,31 @@ public sealed class MainForm : Form
         {
             return;
         }
+        var notice = message ?? "登录已过期，请重新登录。待同步操作已保留，重新登录同账号后会继续补传。";
         MessageBox.Show(
             this,
-            message ?? "登录已过期，请重新登录。待同步操作已保留，重新登录同账号后会继续补传。",
+            notice,
             "登录失效",
             MessageBoxButtons.OK,
             MessageBoxIcon.Warning);
         Logout();
+        if (!IsDisposed)
+        {
+            _loginStatus.Text = notice;
+        }
     }
 
     private void Logout()
     {
+        var previousAccount = _session?.Account;
         _session?.Logout();
         _session?.Dispose();
         _session = null;
         ShowLogin();
+        if (!string.IsNullOrWhiteSpace(previousAccount))
+        {
+            _accountBox.Text = previousAccount;
+        }
     }
 
     private void ShowMain()
@@ -805,6 +815,7 @@ public sealed class MainForm : Form
         ApiException { ErrorCode: "redirect_not_allowed" } => "服务器重定向到其他来源，已阻止请求。",
         ApiException { ErrorCode: "too_many_redirects" } => "服务器重定向次数过多，已停止请求。",
         ApiException { ErrorCode: "invalid_redirect" } => "服务器返回了无效的重定向地址，已阻止请求。",
+        ApiException { StatusCode: 401, ErrorCode: "invalid_credentials" } => "账号或密码错误，请重新输入。",
         ApiException { StatusCode: 401 } => "登录已过期或凭证无效，请重新登录。",
         ApiException { StatusCode: 409 } => "与服务端版本冲突，请刷新后重试。",
         ApiException { StatusCode: 410 } => "任务已被其他客户端删除，请刷新。",

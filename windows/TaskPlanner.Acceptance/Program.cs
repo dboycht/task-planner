@@ -16,10 +16,11 @@ internal static class Program
         {
             var options = AcceptanceOptions.Parse(args);
             SessionMigrationChecks.Run(options.WorkDirectory);
+            await SessionRecoveryChecks.Run(options.WorkDirectory);
             await RunAsync(options);
             await RunFakeBackendChecksAsync(options.WorkDirectory);
             await RunQueueFakeChecksAsync(options.WorkDirectory);
-            Console.WriteLine("PASS: Windows 最小客户端验收（双会话同步、409 冲突、账号隔离、游标持久化、分页、目录锁、传输安全、databaseId 隔离与换库、离线队列、冲突/删除停止重放）");
+            Console.WriteLine("PASS: Windows 最小客户端验收（双会话同步、409 冲突、账号隔离、游标持久化、分页、目录锁、传输安全、databaseId 隔离与换库、离线队列、冲突/删除停止重放、会话过期重登续传）");
             return 0;
         }
         catch (Exception ex)
