@@ -29,6 +29,7 @@ class TaskSync(
 
     data class Conflict(val cloudId: String, val title: String, val reason: String)
     private data class Session(val api: LocalSyncApi, val token: String, val account: SyncAccount)
+    private class InvalidCredentials : Exception()
 
     private val dao = db.syncDao()
     private val tasks = db.taskDao()
@@ -43,12 +44,17 @@ class TaskSync(
         val name = account.trim()
         require(name.isNotEmpty() && password.isNotEmpty())
         val api = LocalSyncApi(server)
-        val result = api.request("login", "POST", data = JSONObject().put("account", name)
-            .put("password", password).toString())
+        val result = try {
+            api.request("login", "POST", data = JSONObject().put("account", name)
+                .put("password", password).toString())
+        } catch (error: SyncHttpError) {
+            if (error.status != 401) throw error
+            throw InvalidCredentials()
+        }
         val databaseId = UUID.fromString(result.getString("databaseId")).toString()
         val token = result.getString("token")
         val scope = JSONArray(listOf(api.server, databaseId, name)).toString()
-        val removed = db.withTransaction {
+        val removed = if (dao.active()?.scope == scope) emptyList() else db.withTransaction {
             val hidden = tasks.getAll().filter { it.syncScope != null && it.syncScope != scope }
             dao.deactivate()
             val binding = (dao.account(scope) ?: SyncAccount(scope, api.server, name, databaseId))
@@ -204,10 +210,12 @@ class TaskSync(
         } catch (error: CancellationException) {
             _status.value = _status.value.copy(busy = false)
             throw error
+        } catch (_: InvalidCredentials) {
+            message = "账号或密码错误，请重新输入。"
         } catch (error: SyncHttpError) {
             if (error.status == 401) {
                 session = null
-                message = "登录失败或会话已过期，请重新登录"
+                message = "登录已过期，请重新登录。同账号的待上传操作已保留。"
             } else {
                 message = "同步失败（HTTP ${error.status}）"
             }

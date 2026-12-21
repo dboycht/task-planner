@@ -40,7 +40,10 @@ internal fun TaskSyncSettings() {
     if (state.connected) {
         Text("账号 ${state.account} · 待上传 ${state.pending}")
     } else {
-        if (state.account.isNotEmpty()) Text("离线账号 ${state.account} · 待上传 ${state.pending}")
+        if (state.account.isNotEmpty()) {
+            Text("离线账号 ${state.account} · 待上传 ${state.pending}")
+            if (state.message.isEmpty()) Text("重新登录同一账号即可继续同步。")
+        }
         OutlinedTextField(server, { server = it }, Modifier.fillMaxWidth(), label = { Text("服务地址") }, singleLine = true)
         OutlinedTextField(account, { account = it }, Modifier.fillMaxWidth(), label = { Text("账号") }, singleLine = true)
         OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), label = { Text("密码") },
