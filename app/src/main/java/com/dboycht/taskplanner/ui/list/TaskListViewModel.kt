@@ -8,6 +8,7 @@ import com.dboycht.taskplanner.model.Task
 import com.dboycht.taskplanner.model.TaskFilter
 import com.dboycht.taskplanner.model.TaskGrouper
 import com.dboycht.taskplanner.model.TaskGroup
+import com.dboycht.taskplanner.model.TaskGroupKey
 import com.dboycht.taskplanner.model.TaskStatus
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -28,9 +29,10 @@ class TaskListViewModel(application: Application) : AndroidViewModel(application
 
     /**
      * 分组在数据/过滤条件变化时重算（now 取当下）。
+     * 键为 [TaskGroupKey]：固定时间桶 + 逐月桶（见 [com.dboycht.taskplanner.model.TaskGrouping]）。
      * 已知限制：无数据变化时跨天不会自动重新分组（M4 处理，见 DEVELOPMENT.md）。
      */
-    val groups: StateFlow<Map<TaskGroup, List<Task>>> =
+    val groups: StateFlow<Map<TaskGroupKey, List<Task>>> =
         combine(repository.observeTasks(), filter) { tasks, f ->
             TaskGrouper.groupAndSort(TaskFilter.apply(tasks, f), System.currentTimeMillis(), ZoneId.systemDefault())
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net.NetworkInformation;
 using System.Reflection;
 using TaskPlanner.Sync;
 
@@ -11,6 +12,10 @@ public sealed class MainForm : Form
     private bool _busy;
     private readonly System.Windows.Forms.Timer _syncTimer = new() { Interval = 2000 };
     private bool _autoSyncRunning;
+    private bool _autoRefreshDownlinkPending;
+    private DateTime _nextAutoDownlinkUtc = DateTime.MinValue;
+    private int _autoDownlinkFailures;
+    private static readonly int[] AutoDownlinkBackoffSeconds = { 2, 5, 10, 30, 60 };
 
     private readonly Panel _loginPanel = new() { Dock = DockStyle.Fill };
     private readonly Panel _mainPanel = new() { Dock = DockStyle.Fill };
@@ -77,10 +82,14 @@ public sealed class MainForm : Form
         _listView.SelectedIndexChanged += (_, _) => UpdateButtons();
         _syncTimer.Tick += async (_, _) => await AutoSyncTickAsync();
         _syncTimer.Start();
+        NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+        NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
         FormClosed += (_, _) =>
         {
             _syncTimer.Stop();
             _syncTimer.Dispose();
+            NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+            NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
             _session?.Dispose();
         };
         Shown += async (_, _) =>
@@ -209,6 +218,7 @@ public sealed class MainForm : Form
             await session.LoginAsync(account, password);
             _passwordBox.Clear();
             _loginStatus.Text = "";
+            ResetAutoSyncState();
             ShowMain();
             UpdateList();
             await InitialSyncAfterSessionAsync(session, $"已登录 {session.Account}");
@@ -243,6 +253,7 @@ public sealed class MainForm : Form
                 return;
             }
             _session = session;
+            ResetAutoSyncState();
             ShowMain();
             UpdateList();
             await InitialSyncAfterSessionAsync(session, $"已恢复上次登录 {session.Account}");
@@ -321,6 +332,7 @@ public sealed class MainForm : Form
             messages.Add($"另有旧数据库实例的 {session.RetainedPendingCount} 笔待同步操作已保留，未发送到当前库");
         }
         UpdateList();
+        ResetAutoSyncState();
         SetStatus($"{prefix}：{string.Join("；", messages)}；本地共 {session.Tasks.Count} 条任务。{SyncSummary(session)}");
     }
 
@@ -348,6 +360,7 @@ public sealed class MainForm : Form
             }
             var result = await session.RefreshAsync();
             UpdateList();
+            ResetAutoSyncState();
             var parts = new List<string> { $"刷新 {result.Applied} 条变更（{result.Pages} 页）" };
             if (flush.Completed > 0)
             {
@@ -498,7 +511,8 @@ public sealed class MainForm : Form
         {
             return;
         }
-        if (!session.HasRunnablePending)
+        if (!session.HasRunnablePending
+            && !(_autoRefreshDownlinkPending && DateTime.UtcNow >= _nextAutoDownlinkUtc))
         {
             UpdateQueueLabel();
             return;
@@ -507,34 +521,95 @@ public sealed class MainForm : Form
         _autoSyncRunning = true;
         try
         {
-            var result = await session.FlushAsync();
-            if (!ReferenceEquals(_session, session))
+            if (session.HasRunnablePending)
             {
-                return;
+                var result = await session.FlushAsync();
+                if (!ReferenceEquals(_session, session))
+                {
+                    return;
+                }
+                if (result.AuthExpired)
+                {
+                    HandleAuthExpired();
+                    return;
+                }
+                if (result.TransientFailure || result.SkippedForBackoff)
+                {
+                    if (result.TransientFailure)
+                    {
+                        SetStatus($"网络不可用：待同步 {result.Pending} 笔，稍后自动重试。{SyncSummary(session)}");
+                    }
+                    return;
+                }
+                if (result.Completed > 0 || result.Conflicts > 0)
+                {
+                    UpdateList();
+                    var parts = new List<string>();
+                    if (result.Completed > 0)
+                    {
+                        parts.Add($"自动补传 {result.Completed} 笔");
+                    }
+                    if (result.Conflicts > 0)
+                    {
+                        parts.Add("存在冲突，请选中任务后点击「处理冲突」");
+                    }
+                    SetStatus(string.Join("；", parts) + "。" + SyncSummary(session));
+                }
+                _autoRefreshDownlinkPending = true;
+                _nextAutoDownlinkUtc = DateTime.MinValue;
             }
-            if (result.AuthExpired)
+
+            if (_autoRefreshDownlinkPending && DateTime.UtcNow >= _nextAutoDownlinkUtc)
+            {
+                try
+                {
+                    var refresh = await session.RefreshAsync();
+                    if (!ReferenceEquals(_session, session))
+                    {
+                        return;
+                    }
+                    _autoRefreshDownlinkPending = false;
+                    _autoDownlinkFailures = 0;
+                    _nextAutoDownlinkUtc = DateTime.MinValue;
+                    UpdateList();
+                    SetStatus(
+                        $"已自动同步：刷新 {refresh.Applied} 条变更（{refresh.Pages} 页），"
+                        + $"本地共 {session.Tasks.Count} 条任务。{SyncSummary(session)}");
+                }
+                catch (ApiException ex) when (ex.StatusCode == 401)
+                {
+                    if (ReferenceEquals(_session, session))
+                    {
+                        HandleAuthExpired();
+                    }
+                    return;
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    if (!ReferenceEquals(_session, session))
+                    {
+                        return;
+                    }
+                    _autoDownlinkFailures++;
+                    var index = Math.Min(_autoDownlinkFailures - 1, AutoDownlinkBackoffSeconds.Length - 1);
+                    _nextAutoDownlinkUtc = DateTime.UtcNow.AddSeconds(AutoDownlinkBackoffSeconds[index]);
+                    SetStatus($"自动同步暂不可用：{FriendlyMessage(ex)}；稍后重试。{SyncSummary(session)}");
+                }
+            }
+        }
+        catch (ApiException ex) when (ex.StatusCode == 401)
+        {
+            if (ReferenceEquals(_session, session))
             {
                 HandleAuthExpired();
-                return;
             }
-            if (result.Completed > 0 || result.Conflicts > 0)
-            {
-                UpdateList();
-                var parts = new List<string>();
-                if (result.Completed > 0)
-                {
-                    parts.Add($"自动补传 {result.Completed} 笔");
-                }
-                if (result.Conflicts > 0)
-                {
-                    parts.Add("存在冲突，请选中任务后点击「处理冲突」");
-                }
-                SetStatus(string.Join("；", parts) + "。" + SyncSummary(session));
-            }
-            else if (result.TransientFailure)
-            {
-                SetStatus($"网络不可用：待同步 {result.Pending} 笔，稍后自动重试。{SyncSummary(session)}");
-            }
+        }
+        catch (OperationCanceledException)
+        {
         }
         catch (Exception ex)
         {
@@ -547,6 +622,62 @@ public sealed class MainForm : Form
         {
             _autoSyncRunning = false;
         }
+    }
+
+    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
+    {
+        if (e.IsAvailable)
+        {
+            QueueNetworkSync();
+        }
+    }
+
+    private void OnNetworkAddressChanged(object? sender, EventArgs e)
+    {
+        try
+        {
+            if (NetworkInterface.GetIsNetworkAvailable())
+            {
+                QueueNetworkSync();
+            }
+        }
+        catch (NetworkInformationException)
+        {
+        }
+    }
+
+    private void QueueNetworkSync()
+    {
+        if (IsDisposed || !IsHandleCreated)
+        {
+            return;
+        }
+        try
+        {
+            BeginInvoke(new Action(SignalNetworkAvailable));
+        }
+        catch (InvalidOperationException)
+        {
+        }
+    }
+
+    private void SignalNetworkAvailable()
+    {
+        if (IsDisposed || _session is not { IsLoggedIn: true })
+        {
+            return;
+        }
+        _autoRefreshDownlinkPending = true;
+        _autoDownlinkFailures = 0;
+        _nextAutoDownlinkUtc = DateTime.MinValue;
+        _ = AutoSyncTickAsync();
+    }
+
+    private void ResetAutoSyncState()
+    {
+        _autoRefreshDownlinkPending = false;
+        _autoDownlinkFailures = 0;
+        _nextAutoDownlinkUtc = DateTime.MinValue;
     }
 
     private async Task ResolveConflictAsync()
@@ -629,6 +760,7 @@ public sealed class MainForm : Form
         _session?.Logout();
         _session?.Dispose();
         _session = null;
+        ResetAutoSyncState();
         ShowLogin();
         if (!string.IsNullOrWhiteSpace(previousAccount))
         {

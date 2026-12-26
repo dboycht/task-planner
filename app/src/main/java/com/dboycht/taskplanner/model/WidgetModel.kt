@@ -30,10 +30,17 @@ object WidgetModel {
         val grouped = TaskGrouper.groupAndSort(tasks, now, zone)
         val rows = mutableListOf<Row>()
         var items = 0
-        for (group in listOf(TaskGroup.OVERDUE, TaskGroup.TODAY, TaskGroup.UPCOMING)) {
-            val list = grouped[group].orEmpty()
+        // 小组件空间有限：只取最近的几个时间桶（逾期→今天→明天→后天→一周内→…），
+        // 逐月桶太远，不上桌面。顺序沿用主列表的键顺序。
+        val wanted = setOf(
+            TaskGroup.OVERDUE, TaskGroup.TODAY, TaskGroup.TOMORROW,
+            TaskGroup.DAY_AFTER, TaskGroup.THIS_WEEK, TaskGroup.WITHIN_15_DAYS,
+            TaskGroup.WITHIN_A_MONTH,
+        )
+        for ((key, list) in grouped) {
+            if (key !is TaskGroupKey.Fixed || key.group !in wanted) continue
             if (list.isEmpty()) continue
-            rows += Row.Header("${group.label} · ${list.size}")
+            rows += Row.Header("${key.label} · ${list.size}")
             for (task in list) {
                 if (items >= MAX_ROWS) break
                 rows += Row.Item(

@@ -30,7 +30,7 @@ class TaskPlannerApp : Application(), CalendarSyncBridge {
     }
 
     val repository: TaskRepository by lazy { TaskRepository(database) }
-    val taskSync: TaskSync by lazy { TaskSync(database, repository, ::maintenanceSync) }
+    val taskSync: TaskSync by lazy { TaskSync(this, database, repository, ::maintenanceSync) }
 
     val presetRepository: PresetRepository by lazy {
         PresetRepository(database.reminderPresetDao(), appScope)
@@ -57,6 +57,7 @@ class TaskPlannerApp : Application(), CalendarSyncBridge {
      * [removed] 是刚被删除的任务快照（含 calendarEventId），其日历事件在此清理。
      */
     fun maintenanceSync(removed: List<Task> = emptyList()) {
+        taskSync.scheduleBackgroundSyncIfNeeded()
         appScope.launch { maintenanceSyncNow(removed) }
     }
 

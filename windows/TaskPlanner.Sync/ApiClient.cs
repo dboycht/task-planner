@@ -45,6 +45,22 @@ public sealed class ApiClient : IDisposable
         return result;
     }
 
+    public async Task<LoginResult> RefreshSessionAsync(string refreshToken, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(refreshToken))
+        {
+            throw new ArgumentException("刷新令牌不能为空", nameof(refreshToken));
+        }
+        var body = new Dictionary<string, object?>
+        {
+            ["refreshToken"] = refreshToken,
+        };
+        var payload = JsonSerializer.SerializeToUtf8Bytes(body, JsonOptions);
+        using var response = await SendAsync(
+            HttpMethod.Post, "v1/session/refresh", payload, withAuth: false, ct: ct);
+        return await ReadAsync<LoginResult>(response, ct);
+    }
+
     public async Task<ChangePage> GetChangesAsync(long after, CancellationToken ct = default)
     {
         using var response = await SendAsync(HttpMethod.Get, $"v1/changes?after={after}", null, ct: ct);

@@ -1,6 +1,18 @@
 # CloudBase 同步后端
 
-HTTP 云函数沿用客户端的 `/v1` 接口。登录由 CloudBase Auth 校验用户名和密码，并返回会话、到期时间和数据库实例 ID。任务读取、写入和增量拉取由 PostgreSQL 函数执行，数据库按登录身份和测试账号白名单限制访问。
+HTTP 云函数沿用客户端的 `/v1` 接口。登录由 CloudBase Auth 校验用户名和密码，并返回会话、到期时间、刷新令牌、用户 ID 和数据库实例 ID。任务读取、写入和增量拉取由 PostgreSQL 函数执行，数据库按登录身份和测试账号白名单限制访问。
+
+| 接口 | 说明 |
+| --- | --- |
+| `POST /v1/login` | 请求 `account`、`password`。返回 `token`、`expiresAt`（UTC Unix 秒）、`databaseId`，并新增 `refreshToken`、`subject`。 |
+| `POST /v1/session/refresh` | 请求体只能含 `refreshToken`，不依赖旧访问令牌。调用 CloudBase Auth `/auth/v1/token` 的 `grant_type=refresh_token`（与登录同一默认应用标识），重新核对账号白名单和数据库实例，返回与登录相同的五个字段。CloudBase 刷新会轮换令牌。 |
+| `GET /v1/changes`、`GET/PUT/DELETE /v1/tasks/{uuid}` | 沿用原有 Bearer 访问令牌和增量同步协议。 |
+
+刷新错误映射：上游确认 `invalid_grant`、`INVALID_REFRESH_TOKEN`、`REFRESH_TOKEN_EXPIRED`、`REFRESH_TOKEN_DISABLED`、`REFRESH_TOKEN_EXHAUSTED`，或账号已撤销，返回 `401 invalid_session`；**实测 CloudBase 对已轮换掉的 refreshToken 返回 `404 {"error":"not_found","error_code":5}`，同样映射为 `401 invalid_session`**（兼容仅有 `error_code:5`）。限流返回 `429 rate_limited`；超时、网络错误、5xx 返回 `502 upstream_unavailable`；未确认的上游 4xx 返回 `502 upstream_auth_error`，不当作会话失效；上游响应缺字段返回 `502 unexpected_auth_response`。全部响应带 `Cache-Control: no-store`。令牌和请求体不写入日志。
+
+CloudBase 控制台「身份认证 → Token 管理」应配置：访问令牌 2 小时、刷新令牌 30 天、最大会话数 3（同账号手机和 Windows 两端）。第三方部署环境须核对版本和当前配置，本机无部署权限时不能代替上线核对。
+
+开发检查：在项目根执行 `node --check sync-server/cloudbase/index.js` 与 `node sync-server/cloudbase/check.js`。检查使用进程内假上游，不接触线上凭据。
 
 | 文件 | 职责 |
 | --- | --- |

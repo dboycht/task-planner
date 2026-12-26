@@ -39,7 +39,8 @@ TaskPlanner.Windows.exe --server http://127.0.0.1:8765 --data-dir D:\path\to\dat
 本地状态 `state.json` 以「服务器地址 + 数据库实例标识 + 账号」为键，分别保存增量游标和任务缓存；
 同时保存每账号的待同步操作队列与冲突记录。登录只使用会话凭据（本地保存以便离线重启恢复
 上次会话），密码不落盘。会话凭据通过 Windows DPAPI（CurrentUser）加密保存在
-`session.credential`，记录内包含服务地址、账号、数据库实例、过期时间与 token，单文件原子替换；
+`session.credential`，记录内包含服务地址、账号、数据库实例、过期时间、token、refreshToken
+与 subject，单文件原子替换；
 `state.json` 只保存任务/游标/队列，不含任何会话元数据或 token，临时文件也不含明文 token。
 退出登录会清除保存的会话凭据，但保留待同步队列。旧版明文格式与旧双文件格式（`state.json`
 的 `lastSession` + `session.credential`）没有可靠绑定，加载时清除会话 metadata 与凭据并要求
@@ -65,6 +66,26 @@ TaskPlanner.Windows.exe --server http://127.0.0.1:8765 --data-dir D:\path\to\dat
 - 401：提示重新登录。会话过期时弹出「登录失效」并退回登录页，本地任务与待同步队列保留；
   登录页回填原账号并显示过期说明。同账号重新登录后按原 operationId 只补传一次；
   错误密码提示「账号或密码错误，请重新输入。」，改用其他账号不会重放前一账号的队列。
+
+## 自动续期
+
+- 登录响应新增 `refreshToken` 与 `subject`（服务器确认的用户 ID）。客户端只把它们写入
+  DPAPI 加密的 `session.credential`；`state.json` 仍只放任务、游标、队列与冲突。
+- 每次同步请求前，若访问令牌已过期或距到期 60 秒以内，先用 `POST /v1/session/refresh`
+  刷新（请求体只含 `refreshToken`，不带旧访问令牌）。业务请求收到 401 时最多刷新一次，
+  再用同一 `operationId` 与原请求体重试一次；重试仍 401 则判定会话失效。
+- 刷新响应必须含新的访问令牌、轮换后的 refreshToken、expiresAt、subject 与 databaseId，
+  且 subject（若旧记录有）和 databaseId 必须与当前会话一致。刷新成功后先原子落盘新令牌，
+  再放行被串行等待的同步请求；并发同步等待同一次刷新。
+- 明确失效（刷新接口 401，例如 `invalid_grant`/`REFRESH_TOKEN_EXPIRED`/`REFRESH_TOKEN_DISABLED`/
+  `REFRESH_TOKEN_EXHAUSTED`，或账号被撤销）只清除会话凭据并要求重新登录，任务、游标、队列
+  与原 operationId 保留。断网、超时、429、5xx 等暂时失败保留凭据和队列并退避重试；网络恢复
+  回调与既有 2 秒定时器触发同一自动同步入口，补传成功后继续增量拉取。
+- 退出登录、切换账号/服务时取消旧会话代次的工作；晚到的刷新结果不会重建已清除的凭据或
+  覆盖新会话。没有 `refreshToken` 的旧凭据记录在访问令牌有效期内继续可用，到期后重新登录
+  一次取得新会话（旧 DPAPI 记录仍可恢复，任务/队列不变）。
+- 启动恢复会话后立即同步；运行期间定时器与系统联网回调（`NetworkAvailabilityChanged` /
+  `NetworkAddressChanged`）触发同一自动同步入口。手动「刷新」仍强制补传并拉取变更。
 
 ## 离线队列与自动补传
 
@@ -97,6 +118,8 @@ dotnet run --project windows/TaskPlanner.Acceptance -c Release -- \
 另一账号隔离、105 条任务跨页拉取、游标持久化与同目录多账号游标隔离、
 数据目录独占锁、非回环 HTTP 拒绝、重定向降级/跨源拒绝与同源跟随、
 缺少 `databaseId` 明确报错、按 `databaseId` 隔离缓存与换库后从 0 重拉，
-  以及离线队列持久化/重启恢复、409 冲突不阻塞独立任务、删除标记与 410 停止重放、
-  会话过期 401 后原队列/操作 ID 保留、错误密码与换账号不丢队列、同账号重登只补传一次（Q7）。
+以及离线队列持久化/重启恢复、409 冲突不阻塞独立任务、删除标记与 410 停止重放、
+会话过期 401 后原队列/操作 ID 保留、错误密码与换账号不丢队列、同账号重登只补传一次（Q7），
+以及自动续期 Q8（临近到期刷新与轮换落盘、冷启动恢复、401 刷新后原请求重试、明确失效与
+暂时失败、subject/databaseId 不符、并发只刷新一次、退出代次取消、旧凭据兼容）。
 每次运行使用全新随机运行目录，但服务端测试库应是新建的（初始无任务/变更）。

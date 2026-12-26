@@ -14,11 +14,13 @@ public sealed class AccountState
 
 public sealed class SessionRecord
 {
-    public int Version { get; set; } = 1;
+    public int Version { get; set; } = 2;
     public string ServerUrl { get; set; } = "";
     public string Account { get; set; } = "";
     public string DatabaseId { get; set; } = "";
     public string Token { get; set; } = "";
+    public string RefreshToken { get; set; } = "";
+    public string Subject { get; set; } = "";
     public long ExpiresAt { get; set; }
 }
 

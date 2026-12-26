@@ -26,11 +26,16 @@ public sealed class SyncSession : IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly int[] BackoffSeconds = { 2, 5, 10, 30, 60 };
+    private const long RefreshAheadSeconds = 60;
 
     private readonly LocalStateStore _store;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private AccountState? _state;
     private string _accountKey = "";
+    private string _refreshToken = "";
+    private string _subject = "";
+    private int _generation;
+    private CancellationTokenSource _epochCts = new();
     private int _consecutiveTransientFailures;
     private DateTimeOffset _nextRetryUtc = DateTimeOffset.MinValue;
     private bool _disposed;
@@ -40,6 +45,8 @@ public sealed class SyncSession : IDisposable
     public string Account { get; private set; } = "";
     public string DatabaseId { get; private set; } = "";
     public long TokenExpiresAt { get; private set; }
+    public string Subject => _subject;
+    public bool HasRefreshToken => !string.IsNullOrEmpty(_refreshToken);
 
     public SyncSession(string serverUrl, string dataDirectory)
     {
@@ -129,20 +136,16 @@ public sealed class SyncSession : IDisposable
                 Api.Token = null;
                 throw new ApiException(0, "missing_database_id");
             }
+            BeginNewEpoch();
             Account = trimmed;
             DatabaseId = login.DatabaseId;
             TokenExpiresAt = login.ExpiresAt;
+            _refreshToken = login.RefreshToken ?? "";
+            _subject = login.Subject ?? "";
             _accountKey = BuildKey(trimmed, DatabaseId);
             _state = _store.GetAccount(_accountKey);
             _store.Save();
-            _store.SaveSessionRecord(new SessionRecord
-            {
-                ServerUrl = ServerUrl,
-                Account = Account,
-                DatabaseId = DatabaseId,
-                ExpiresAt = login.ExpiresAt,
-                Token = login.Token,
-            });
+            PersistSessionCredential();
             ResetBackoff();
         }
         finally
@@ -182,6 +185,8 @@ public sealed class SyncSession : IDisposable
         Account = record.Account;
         DatabaseId = record.DatabaseId;
         TokenExpiresAt = record.ExpiresAt;
+        _refreshToken = record.RefreshToken ?? "";
+        _subject = record.Subject ?? "";
         _accountKey = BuildKey(Account, DatabaseId);
         _state = _store.GetAccount(_accountKey);
         ResetBackoff();
@@ -190,10 +195,13 @@ public sealed class SyncSession : IDisposable
 
     public void Logout()
     {
+        BeginNewEpoch();
         Api.Token = null;
         Account = "";
         DatabaseId = "";
         TokenExpiresAt = 0;
+        _refreshToken = "";
+        _subject = "";
         _state = null;
         _accountKey = "";
         _store.ClearSessionCredential();
@@ -427,6 +435,155 @@ public sealed class SyncSession : IDisposable
         return "已同步";
     }
 
+    private async Task<T> CallAuthorizedAsync<T>(
+        Func<CancellationToken, Task<T>> request,
+        CancellationToken ct)
+    {
+        var generation = _generation;
+        var epoch = _epochCts;
+        ThrowIfSessionEnded(generation, epoch);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, epoch.Token);
+        var requestCt = linked.Token;
+        await EnsureFreshBeforeRequestAsync(generation, requestCt);
+        try
+        {
+            var result = await request(requestCt);
+            ThrowIfSessionEnded(generation, epoch);
+            return result;
+        }
+        catch (ApiException ex) when (ex.StatusCode == 401)
+        {
+            ThrowIfSessionEnded(generation, epoch);
+            if (string.IsNullOrEmpty(_refreshToken))
+            {
+                InvalidateSession(generation);
+                throw new ApiException(401, "invalid_session");
+            }
+            await RefreshAccessTokenAsync(generation, requestCt);
+            try
+            {
+                var result = await request(requestCt);
+                ThrowIfSessionEnded(generation, epoch);
+                return result;
+            }
+            catch (ApiException retry) when (retry.StatusCode == 401)
+            {
+                InvalidateSession(generation);
+                throw new ApiException(401, "invalid_session");
+            }
+        }
+    }
+
+    private async Task EnsureFreshBeforeRequestAsync(int generation, CancellationToken ct)
+    {
+        if (generation != _generation)
+        {
+            throw new OperationCanceledException("会话已结束");
+        }
+        if (string.IsNullOrEmpty(_refreshToken))
+        {
+            return;
+        }
+        if (TokenExpiresAt > DateTimeOffset.UtcNow.ToUnixTimeSeconds() + RefreshAheadSeconds)
+        {
+            return;
+        }
+        await RefreshAccessTokenAsync(generation, ct);
+    }
+
+    private async Task RefreshAccessTokenAsync(int generation, CancellationToken ct)
+    {
+        if (generation != _generation)
+        {
+            throw new OperationCanceledException("会话已结束");
+        }
+        if (string.IsNullOrEmpty(_refreshToken))
+        {
+            throw new ApiException(401, "invalid_session");
+        }
+
+        LoginResult refreshed;
+        try
+        {
+            refreshed = await Api.RefreshSessionAsync(_refreshToken, ct);
+        }
+        catch (ApiException ex) when (ex.StatusCode == 401 || ex.ErrorCode == "account_not_enabled")
+        {
+            InvalidateSession(generation);
+            throw new ApiException(401, "invalid_session");
+        }
+
+        if (generation != _generation)
+        {
+            throw new OperationCanceledException("会话已结束");
+        }
+        if (string.IsNullOrWhiteSpace(refreshed.Token)
+            || string.IsNullOrWhiteSpace(refreshed.RefreshToken)
+            || string.IsNullOrWhiteSpace(refreshed.Subject)
+            || string.IsNullOrWhiteSpace(refreshed.DatabaseId)
+            || refreshed.ExpiresAt <= DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+        {
+            throw new ApiException(502, "unexpected_auth_response");
+        }
+        if ((!string.IsNullOrEmpty(_subject)
+                && !string.Equals(refreshed.Subject, _subject, StringComparison.Ordinal))
+            || !string.Equals(refreshed.DatabaseId, DatabaseId, StringComparison.Ordinal))
+        {
+            InvalidateSession(generation);
+            throw new ApiException(401, "session_scope_changed");
+        }
+
+        Api.Token = refreshed.Token;
+        TokenExpiresAt = refreshed.ExpiresAt;
+        _refreshToken = refreshed.RefreshToken;
+        _subject = refreshed.Subject;
+        PersistSessionCredential();
+    }
+
+    private void PersistSessionCredential()
+    {
+        _store.SaveSessionRecord(new SessionRecord
+        {
+            ServerUrl = ServerUrl,
+            Account = Account,
+            DatabaseId = DatabaseId,
+            ExpiresAt = TokenExpiresAt,
+            Token = Api.Token ?? "",
+            RefreshToken = _refreshToken,
+            Subject = _subject,
+        });
+    }
+
+    private void InvalidateSession(int generation)
+    {
+        if (generation != _generation)
+        {
+            return;
+        }
+        Api.Token = null;
+        TokenExpiresAt = 0;
+        _refreshToken = "";
+        _subject = "";
+        _store.ClearSessionCredential();
+        ResetBackoff();
+    }
+
+    private void BeginNewEpoch()
+    {
+        _generation++;
+        var previous = _epochCts;
+        _epochCts = new CancellationTokenSource();
+        previous.Cancel();
+    }
+
+    private void ThrowIfSessionEnded(int generation, CancellationTokenSource epoch)
+    {
+        if (generation != _generation || epoch.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("会话已结束");
+        }
+    }
+
     private async Task<RefreshResult> RefreshCoreAsync(CancellationToken ct)
     {
         var state = RequireState();
@@ -435,7 +592,7 @@ public sealed class SyncSession : IDisposable
         var confirmations = new HashSet<string>();
         while (true)
         {
-            var page = await Api.GetChangesAsync(state.Cursor, ct);
+            var page = await CallAuthorizedAsync(token => Api.GetChangesAsync(state.Cursor, token), ct);
             if (string.IsNullOrWhiteSpace(page.DatabaseId))
             {
                 throw new ApiException(0, "missing_database_id");
@@ -448,14 +605,7 @@ public sealed class SyncSession : IDisposable
                 DatabaseId = page.DatabaseId;
                 _accountKey = BuildKey(Account, DatabaseId);
                 _state = _store.GetAccount(_accountKey);
-                _store.SaveSessionRecord(new SessionRecord
-                {
-                    ServerUrl = ServerUrl,
-                    Account = Account,
-                    DatabaseId = DatabaseId,
-                    ExpiresAt = TokenExpiresAt,
-                    Token = Api.Token ?? "",
-                });
+                PersistSessionCredential();
                 state = _state;
                 pages = 0;
                 applied = 0;
@@ -554,9 +704,11 @@ public sealed class SyncSession : IDisposable
             {
                 TaskDto envelope;
                 if (operation.Method == "PUT")
-                    envelope = await Api.PutTaskJsonAsync(operation.TaskId, operation.RequestJson, ct);
+                    envelope = await CallAuthorizedAsync(
+                        token => Api.PutTaskJsonAsync(operation.TaskId, operation.RequestJson, token), ct);
                 else if (operation.Method == "DELETE")
-                    envelope = await Api.DeleteTaskJsonAsync(operation.TaskId, operation.RequestJson, ct);
+                    envelope = await CallAuthorizedAsync(
+                        token => Api.DeleteTaskJsonAsync(operation.TaskId, operation.RequestJson, token), ct);
                 else
                     throw new InvalidOperationException("未知的待同步操作类型：" + operation.Method);
 
@@ -612,7 +764,7 @@ public sealed class SyncSession : IDisposable
                     null);
                 return false;
             }
-            catch (ApiException ex) when (ex.StatusCode >= 500)
+            catch (ApiException ex) when (ex.StatusCode == 429 || ex.StatusCode >= 500)
             {
                 MarkTransientFailure();
                 return true;
@@ -673,9 +825,11 @@ public sealed class SyncSession : IDisposable
                 {
                     TaskDto envelope;
                     if (operation.Method == "PUT")
-                        envelope = await Api.PutTaskJsonAsync(operation.TaskId, operation.RequestJson, ct);
+                        envelope = await CallAuthorizedAsync(
+                            token => Api.PutTaskJsonAsync(operation.TaskId, operation.RequestJson, token), ct);
                     else if (operation.Method == "DELETE")
-                        envelope = await Api.DeleteTaskJsonAsync(operation.TaskId, operation.RequestJson, ct);
+                        envelope = await CallAuthorizedAsync(
+                            token => Api.DeleteTaskJsonAsync(operation.TaskId, operation.RequestJson, token), ct);
                     else
                         throw new InvalidOperationException("未知的待同步操作类型：" + operation.Method);
 
@@ -729,7 +883,7 @@ public sealed class SyncSession : IDisposable
                         null);
                     break;
                 }
-                catch (ApiException ex) when (ex.StatusCode >= 500)
+                catch (ApiException ex) when (ex.StatusCode == 429 || ex.StatusCode >= 500)
                 {
                     transientFailure = true;
                     break;
@@ -838,8 +992,11 @@ public sealed class SyncSession : IDisposable
             return;
         }
         _disposed = true;
+        _generation++;
+        _epochCts.Cancel();
         Api.Dispose();
         _store.Dispose();
-        _gate.Dispose();
+        // An auto-sync task may still be unwinding after logout; it checks the
+        // generation before touching state and releases the gate last.
     }
 }

@@ -1,6 +1,8 @@
 package com.dboycht.taskplanner
 
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -18,6 +20,7 @@ class MainActivity : ComponentActivity() {
 
     /** 通知点进来要打开的任务 id；由 Root 消费后清空（避免重组时反复跳转）。 */
     private val pendingTaskId = mutableStateOf<Long?>(null)
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -40,6 +43,40 @@ class MainActivity : ComponentActivity() {
                     openTaskId = pendingTaskId.value,
                     onOpenTaskConsumed = { pendingTaskId.value = null },
                 )
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                lifecycleScope.launch {
+                    val sync = (application as TaskPlannerApp).taskSync
+                    val state = sync.status.value
+                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                        && state.connected && !state.busy) {
+                        sync.refresh()
+                    }
+                }
+            }
+        }
+        try {
+            manager.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        } catch (_: RuntimeException) {
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        val callback = networkCallback
+        networkCallback = null
+        if (callback != null) {
+            try {
+                getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback)
+            } catch (_: IllegalArgumentException) {
             }
         }
     }

@@ -24,7 +24,7 @@ class WidgetModelTest {
     ) = Task(id = id, title = title, dueTime = due, priority = priority, status = status)
 
     @Test
-    fun `分组头与顺序 逾期今日近期 已完成与未定时不进组件`() {
+    fun `分组头与顺序 逾期今天 已完成与未定时不进组件`() {
         val tasks = listOf(
             task(1, "过期", due = at(2026, 11, 2, 20, 0)),
             task(2, "今天", due = at(2026, 11, 4, 20, 0)),
@@ -34,9 +34,18 @@ class WidgetModelTest {
         )
         val rows = WidgetModel.buildRows(tasks, now, zone)
         val headers = rows.filterIsInstance<WidgetModel.Row.Header>().map { it.label }
-        assertEquals(listOf("已逾期 · 1", "今日 · 1", "近期 · 1"), headers)
+        // 11-20 距 11-04 为第 17 天 → 一个月内。
+        assertEquals(listOf("已逾期 · 1", "今天 · 1", "一个月内 · 1"), headers)
         val ids = rows.filterIsInstance<WidgetModel.Row.Item>().map { it.taskId }
         assertEquals(listOf(1L, 2L, 3L), ids)
+    }
+
+    @Test
+    fun `逐月桶不上桌面`() {
+        val far = at(2027, 3, 1, 9, 0) // 远超一个月
+        val rows = WidgetModel.buildRows(listOf(task(1, "远期", due = far)), now, zone)
+        assertTrue(rows.filterIsInstance<WidgetModel.Row.Header>().isEmpty())
+        assertTrue(rows.filterIsInstance<WidgetModel.Row.Item>().isEmpty())
     }
 
     @Test

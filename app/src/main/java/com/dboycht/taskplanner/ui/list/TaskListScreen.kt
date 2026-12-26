@@ -76,6 +76,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.dboycht.taskplanner.model.Task
 import com.dboycht.taskplanner.model.TaskFilter
 import com.dboycht.taskplanner.model.TaskGroup
+import com.dboycht.taskplanner.model.TaskGroupKey
 import com.dboycht.taskplanner.model.TaskStatus
 import com.dboycht.taskplanner.model.priorityLabel
 import com.dboycht.taskplanner.ui.about.AboutDialog
@@ -199,11 +200,11 @@ fun TaskListScreen(
                         // 权限之外的第二道坑：ROM 的「耗电行为控制」（无 API 可查，靠闹钟是否真响过反推）。
                         item(key = "backstage-warning") { BackstageWarningCard(allTasks) }
                         var appearIndex = 0
-                        groups.forEach { (group, tasks) ->
-                            if (group == TaskGroup.DONE) {
+                        groups.forEach { (groupKey, tasks) ->
+                            if (groupKey == TaskGroupKey.Fixed(TaskGroup.DONE)) {
                                 // 已完成折叠区：头部常显（可点旋转箭头），内容展开/收起动画。
                                 val headerIdx = appearIndex++
-                                item(key = "header-${group.name}") {
+                                item(key = "header-${groupKey.label}") {
                                     Appear(headerIdx, animOn) {
                                         DoneGroupHeader(
                                             count = tasks.size,
@@ -234,9 +235,9 @@ fun TaskListScreen(
                                 }
                             } else {
                                 val headerIdx = appearIndex++
-                                item(key = "header-${group.name}") {
+                                item(key = "header-${groupKey.label}") {
                                     Appear(headerIdx, animOn) {
-                                        GroupHeader("${group.label} · ${tasks.size}")
+                                        GroupHeader("${groupKey.label} · ${tasks.size}")
                                     }
                                 }
                                 val base = appearIndex

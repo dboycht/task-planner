@@ -32,6 +32,8 @@ public sealed class LoginResult
     public string Token { get; set; } = "";
     public long ExpiresAt { get; set; }
     public string DatabaseId { get; set; } = "";
+    public string RefreshToken { get; set; } = "";
+    public string Subject { get; set; } = "";
 }
 
 public sealed class ChangePage

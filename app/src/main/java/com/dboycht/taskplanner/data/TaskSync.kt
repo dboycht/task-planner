@@ -1,5 +1,6 @@
 package com.dboycht.taskplanner.data
 
+import android.content.Context
 import androidx.room.withTransaction
 import com.dboycht.taskplanner.model.Task
 import kotlinx.coroutines.CancellationException
@@ -13,6 +14,7 @@ import java.time.ZoneId
 import java.util.UUID
 
 class TaskSync(
+    context: Context,
     private val db: AppDatabase,
     private val repository: TaskRepository,
     private val onRoomChanged: (List<Task>) -> Unit,
@@ -28,17 +30,34 @@ class TaskSync(
     )
 
     data class Conflict(val cloudId: String, val title: String, val reason: String)
-    private data class Session(val api: LocalSyncApi, val token: String, val account: SyncAccount)
+
+    private class Session(
+        val api: LocalSyncApi,
+        val account: SyncAccount,
+        var token: String,
+        var refreshToken: String,
+        var subject: String,
+        var expiresAt: Long,
+        val generation: Int,
+    ) {
+        override fun toString(): String = "Session(server=${api.server}, account=${account.name})"
+    }
+
     private class InvalidCredentials : Exception()
 
     private val dao = db.syncDao()
     private val tasks = db.taskDao()
     private val mutex = Mutex()
+    private val credentials = SessionCredentialStore(context)
+    private val scheduler = SyncBackgroundScheduler(context)
     private var session: Session? = null
+    private var generation = 0
     private val _status = MutableStateFlow(Status())
     val status = _status.asStateFlow()
 
-    suspend fun initialize() = mutex.withLock { refreshStatus() }
+    suspend fun initialize() = action {
+        restoreIfNeeded()
+    }
 
     suspend fun login(server: String, account: String, password: String) = action {
         val name = account.trim()
@@ -53,6 +72,9 @@ class TaskSync(
         }
         val databaseId = UUID.fromString(result.getString("databaseId")).toString()
         val token = result.getString("token")
+        val refreshToken = result.optionalString("refreshToken")
+        val subject = result.optionalString("subject")
+        val expiresAt = result.optLong("expiresAt", 0L)
         val scope = JSONArray(listOf(api.server, databaseId, name)).toString()
         val removed = if (dao.active()?.scope == scope) emptyList() else db.withTransaction {
             val hidden = tasks.getAll().filter { it.syncScope != null && it.syncScope != scope }
@@ -63,13 +85,20 @@ class TaskSync(
             hidden.forEach { tasks.setCalendarEventId(it.id, null) }
             hidden.map { it.toDomain() }
         }
-        session = Session(api, token, requireNotNull(dao.account(scope)))
+        val binding = requireNotNull(dao.account(scope))
+        val nextGeneration = ++generation
+        val next = Session(api, binding, token, refreshToken, subject, expiresAt, nextGeneration)
+        credentials.save(next.toRecord())
+        session = next
         onRoomChanged(removed)
         synchronize()
     }
 
     suspend fun logout() = action {
+        generation += 1
         session = null
+        credentials.clear()
+        scheduler.cancel()
         val removed = db.withTransaction {
             val hidden = tasks.getAll().filter { it.syncScope != null }
             hidden.forEach { tasks.setCalendarEventId(it.id, null) }
@@ -93,6 +122,7 @@ class TaskSync(
     }
 
     suspend fun refresh() = action {
+        restoreIfNeeded()
         if (session != null) synchronize()
     }
 
@@ -100,7 +130,7 @@ class TaskSync(
         val current = requireNotNull(session)
         checkDatabase(current, fetchChanges(current, 0))
         val snapshot = try {
-            current.api.request("tasks/$cloudId", token = current.token)
+            authorizedRequest(current, "tasks/$cloudId")
         } catch (error: SyncHttpError) {
             if (error.status != 404) throw error
             JSONObject().put("id", cloudId).put("deleted", true)
@@ -110,6 +140,152 @@ class TaskSync(
             applySnapshot(current.account.scope, snapshot)
         }
         onRoomChanged(listOfNotNull(removed))
+    }
+
+    fun scheduleBackgroundSyncIfNeeded() {
+        if (session != null || credentials.exists()) scheduler.schedule()
+    }
+
+    private suspend fun restoreIfNeeded() {
+        if (session != null) return
+        val record = credentials.read() ?: return
+        val api = try {
+            LocalSyncApi(record.server)
+        } catch (_: IllegalArgumentException) {
+            credentials.clear()
+            return
+        }
+        val scope = JSONArray(listOf(api.server, record.databaseId, record.account)).toString()
+        val binding = dao.account(scope)
+        val active = dao.active()
+        if (binding == null || active?.scope != scope || binding.server != api.server
+            || binding.name != record.account || binding.databaseId != record.databaseId) {
+            credentials.clear()
+            return
+        }
+        if (record.token.isBlank()) {
+            credentials.clear()
+            return
+        }
+        if (record.refreshToken.isBlank() && record.expiresAt <= nowSeconds()) {
+            credentials.clear()
+            return
+        }
+        session = Session(
+            api = api,
+            account = binding,
+            token = record.token,
+            refreshToken = record.refreshToken,
+            subject = record.subject,
+            expiresAt = record.expiresAt,
+            generation = ++generation,
+        )
+    }
+
+    private fun Session.toRecord(): SyncSessionRecord = SyncSessionRecord(
+        server = api.server,
+        account = account.name,
+        databaseId = account.databaseId,
+        subject = subject,
+        token = token,
+        refreshToken = refreshToken,
+        expiresAt = expiresAt,
+    )
+
+    private suspend fun ensureFresh(session: Session) {
+        if (shouldAttemptRefresh(session.refreshToken, session.expiresAt, nowSeconds())) {
+            refreshSession(session)
+        }
+    }
+
+    private suspend fun authorizedRequest(
+        session: Session,
+        path: String,
+        method: String = "GET",
+        data: String? = null,
+    ): JSONObject {
+        if (session !== this.session) throw CancellationException("session_superseded")
+        ensureFresh(session)
+        try {
+            return session.api.request(path, method, session.token, data)
+        } catch (error: SyncHttpError) {
+            if (error.status != 401) throw error
+            if (session.refreshToken.isEmpty()) {
+                dropSessionIfCurrent(session)
+                throw error
+            }
+            refreshSession(session)
+            try {
+                return session.api.request(path, method, session.token, data)
+            } catch (retryError: SyncHttpError) {
+                if (retryError.status == 401) dropSessionIfCurrent(session)
+                throw retryError
+            }
+        }
+    }
+
+    private suspend fun refreshSession(session: Session) {
+        if (session !== this.session || session.generation != generation) {
+            throw CancellationException("session_superseded")
+        }
+        if (session.refreshToken.isEmpty()) {
+            throw SyncHttpError(401, JSONObject().put("error", "invalid_session"))
+        }
+        val result = try {
+            session.api.request(
+                "session/refresh", "POST",
+                data = JSONObject().put("refreshToken", session.refreshToken).toString(),
+            )
+        } catch (error: SyncHttpError) {
+            if (error.status == 401) dropSessionIfCurrent(session)
+            throw error
+        }
+        if (session !== this.session || session.generation != generation) {
+            throw CancellationException("session_superseded")
+        }
+        val newToken = result.optionalString("token")
+        val newRefresh = result.optionalString("refreshToken")
+        val newSubject = result.optionalString("subject")
+        val newDatabaseId = result.optionalString("databaseId")
+        val newExpiresAt = result.optLong("expiresAt", 0L)
+        val now = nowSeconds()
+        if (newToken.isEmpty() || newRefresh.isEmpty() || newSubject.isEmpty()
+            || newDatabaseId.isEmpty() || newExpiresAt <= now) {
+            throw SyncHttpError(502, JSONObject().put("error", "unexpected_auth_response"))
+        }
+        if (!refreshScopeMatches(session.subject, session.account.databaseId, newSubject, newDatabaseId)) {
+            dropSessionIfCurrent(session)
+            throw SyncHttpError(401, JSONObject().put("error", "session_scope_changed"))
+        }
+        val record = SyncSessionRecord(
+            server = session.api.server,
+            account = session.account.name,
+            databaseId = session.account.databaseId,
+            subject = newSubject,
+            token = newToken,
+            refreshToken = newRefresh,
+            expiresAt = newExpiresAt,
+        )
+        // Persist the rotated pair before any queued operation can be released.
+        credentials.save(record)
+        if (session !== this.session || session.generation != generation) {
+            throw CancellationException("session_superseded")
+        }
+        session.token = newToken
+        session.refreshToken = newRefresh
+        session.subject = newSubject
+        session.expiresAt = newExpiresAt
+    }
+
+    private suspend fun dropSessionIfCurrent(expected: Session) {
+        if (session !== expected) return
+        dropSession()
+    }
+
+    private suspend fun dropSession() {
+        generation += 1
+        session = null
+        credentials.clear()
     }
 
     private suspend fun synchronize() {
@@ -125,8 +301,12 @@ class TaskSync(
             if (operation.conflict != null) blocked.add(operation.cloudId)
             if (operation.cloudId in blocked) continue
             val result = try {
-                current.api.request("tasks/${operation.cloudId}", if (operation.deleting) "DELETE" else "PUT",
-                    current.token, operation.request)
+                authorizedRequest(
+                    current,
+                    "tasks/${operation.cloudId}",
+                    if (operation.deleting) "DELETE" else "PUT",
+                    operation.request,
+                )
             } catch (error: SyncHttpError) {
                 if (error.status !in setOf(400, 404, 409, 410)) throw error
                 dao.markConflict(operation.sequence, error.body.optString("error", "rejected"))
@@ -167,11 +347,11 @@ class TaskSync(
     }
 
     private suspend fun fetchChanges(current: Session, cursor: Long) =
-        current.api.request("changes?after=$cursor", token = current.token)
+        authorizedRequest(current, "changes?after=$cursor")
 
-    private fun checkDatabase(current: Session, page: JSONObject) {
+    private suspend fun checkDatabase(current: Session, page: JSONObject) {
         if (page.getString("databaseId") != current.account.databaseId) {
-            session = null
+            dropSessionIfCurrent(current)
             error("database_changed")
         }
     }
@@ -213,11 +393,14 @@ class TaskSync(
         } catch (_: InvalidCredentials) {
             message = "账号或密码错误，请重新输入。"
         } catch (error: SyncHttpError) {
-            if (error.status == 401) {
-                session = null
-                message = "登录已过期，请重新登录。同账号的待上传操作已保留。"
-            } else {
-                message = "同步失败（HTTP ${error.status}）"
+            when (error.status) {
+                401 -> {
+                    dropSession()
+                    message = "登录已过期，请重新登录。同账号的待上传操作已保留。"
+                }
+                429 -> message = "同步请求过于频繁，请稍后重试。"
+                in 500..599 -> message = "同步服务暂时不可用（HTTP ${error.status}），稍后重试。"
+                else -> message = "同步失败（HTTP ${error.status}）"
             }
         } catch (error: Exception) {
             message = when (error.message) {
@@ -226,5 +409,20 @@ class TaskSync(
             }
         }
         refreshStatus(message)
+        scheduleAfterAction()
     }
+
+    private fun scheduleAfterAction() {
+        val state = _status.value
+        if (state.connected && state.pending > state.conflicts.size) {
+            scheduler.schedule()
+        }
+    }
+
+    private fun nowSeconds(): Long = System.currentTimeMillis() / 1000L
+}
+
+private fun JSONObject.optionalString(key: String): String {
+    val value = opt(key) ?: return ""
+    return if (value === JSONObject.NULL) "" else value.toString()
 }
